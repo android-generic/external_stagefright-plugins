@@ -91,7 +91,10 @@ uint32_t C2FFMPEGVideoUtils::getPixelFormat(bool flexible) const {
         case PixelFormatType::YUV_420_PLANER:
             return HAL_PIXEL_FORMAT_YV12;
         case PixelFormatType::RGB_565:
-            return HAL_PIXEL_FORMAT_RGB_565;
+            // On Intel minigbm, RGB_565 is the device-side selector for the
+            // zero-copy 10-bit path; the actual codec buffer is P010.
+            return isGrallocMinigbm() ? HAL_PIXEL_FORMAT_YCBCR_P010
+                                      : HAL_PIXEL_FORMAT_RGB_565;
         case PixelFormatType::RGBX_8888:
             return HAL_PIXEL_FORMAT_RGBX_8888;
         case PixelFormatType::BGRA_8888:
@@ -110,7 +113,8 @@ uint32_t C2FFMPEGVideoUtils::getVAFormat() const {
         case PixelFormatType::YUV_420_PLANER:
             return VA_RT_FORMAT_YUV420;
         case PixelFormatType::RGB_565:
-            return VA_RT_FORMAT_RGB16;
+            return isGrallocMinigbm() ? VA_RT_FORMAT_YUV420_10
+                                      : VA_RT_FORMAT_RGB16;
         case PixelFormatType::BGRA_8888:
         case PixelFormatType::RGBX_8888:
             return VA_RT_FORMAT_RGB32;
@@ -128,7 +132,7 @@ uint32_t C2FFMPEGVideoUtils::getVAFOURCCFormat() const {
         case PixelFormatType::YUV_420_PLANER:
             return VA_FOURCC_YV12;
         case PixelFormatType::RGB_565:
-            return VA_FOURCC_RGB565;
+            return isGrallocMinigbm() ? VA_FOURCC_P010 : VA_FOURCC_RGB565;
         case PixelFormatType::RGBX_8888:
             return VA_FOURCC_RGBX;
         case PixelFormatType::BGRA_8888:
@@ -148,7 +152,7 @@ uint32_t C2FFMPEGVideoUtils::getDRMFOURCCFormat() const {
         case PixelFormatType::YUV_420_PLANER:
             return DRM_FORMAT_YVU420;
         case PixelFormatType::RGB_565:
-            return DRM_FORMAT_RGB565;
+            return isGrallocMinigbm() ? DRM_FORMAT_P010 : DRM_FORMAT_RGB565;
         case PixelFormatType::RGBX_8888:
             return DRM_FORMAT_RGBX8888;
         case PixelFormatType::BGRA_8888:
@@ -167,7 +171,7 @@ enum AVPixelFormat C2FFMPEGVideoUtils::getAVFormat() const {
         case PixelFormatType::YUV_420_PLANER:
             return AV_PIX_FMT_YUV420P;
         case PixelFormatType::RGB_565:
-            return AV_PIX_FMT_RGB565;
+            return isGrallocMinigbm() ? AV_PIX_FMT_P010 : AV_PIX_FMT_RGB565;
         case PixelFormatType::RGBX_8888:
             return AV_PIX_FMT_RGB0;
         case PixelFormatType::BGRA_8888:

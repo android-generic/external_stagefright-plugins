@@ -127,10 +127,11 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
         addParameter(
                 DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
                 .withDefault(new C2StreamProfileLevelInfo::input(0u,
-                        C2Config::PROFILE_HEVC_MAIN, C2Config::LEVEL_HEVC_MAIN_5_1))
+                        C2Config::PROFILE_HEVC_MAIN_10, C2Config::LEVEL_HEVC_MAIN_5_1))
                 .withFields({
                     C2F(mProfileLevel, profile).oneOf({
                             C2Config::PROFILE_HEVC_MAIN,
+                            C2Config::PROFILE_HEVC_MAIN_10,
                             C2Config::PROFILE_HEVC_MAIN_STILL}),
                     C2F(mProfileLevel, level).oneOf({
                             C2Config::LEVEL_HEVC_MAIN_1,
@@ -218,17 +219,24 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
 
     std::shared_ptr<C2StreamColorInfo::output> defaultColorInfo = nullptr;
 
-    if (mUtils->isPixelFormatYUV420()) {
+    const uint32_t outputPixelFormat = mUtils->getPixelFormat(false);
+    const bool isP010 = outputPixelFormat == HAL_PIXEL_FORMAT_YCBCR_P010;
+    // YUV_420 / planar, or minigbm RGB_565 remapped to P010 (10-bit 4:2:0).
+    if (mUtils->isPixelFormatYUV420() || isP010) {
         C2ChromaOffsetStruct locations[1] = { C2ChromaOffsetStruct::ITU_YUV_420_0() };
         defaultColorInfo =
                 C2StreamColorInfo::output::AllocShared(
-                        1u, 0u, 8u /* bitDepth */, C2Color::YUV_420);
+                        1u, 0u,
+                        isP010 ? 10u : 8u /* bitDepth */,
+                        C2Color::YUV_420);
         memcpy(defaultColorInfo->m.locations, locations, sizeof(locations));
 
         defaultColorInfo =
                 C2StreamColorInfo::output::AllocShared(
                         { C2ChromaOffsetStruct::ITU_YUV_420_0() },
-                        0u, 8u /* bitDepth */, C2Color::YUV_420);
+                        0u,
+                        isP010 ? 10u : 8u /* bitDepth */,
+                        C2Color::YUV_420);
     } else {
         defaultColorInfo =
                 C2StreamColorInfo::output::AllocShared(
@@ -244,7 +252,7 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
     addParameter(
             DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
             .withDefault(new C2StreamPixelFormatInfo::output(
-                                 0u, mUtils->getPixelFormat(false)))
+                                 0u, outputPixelFormat))
             .withFields({C2F(mPixelFormat, value).any()})
             .withSetter(Setter<decltype(*mPixelFormat)>::StrictValueWithNoDeps)
             .build());

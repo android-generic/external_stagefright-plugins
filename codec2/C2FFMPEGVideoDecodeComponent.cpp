@@ -1412,6 +1412,8 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
 
     // If we are in VPP mode, and the decoder asks for other formats,
     // we MUST return ENOSYS to let FFmpeg use its internal YUV pool for decoding.
+    // On minigbm, RGB_565 selects the P010 path (see C2FFMPEGVideoUtils), so
+    // getAVFormat() matches AV_PIX_FMT_P010 and Main10 zero-copy is accepted.
     if (!(forceAllocator || mUtils->getAVFormat() == hwfc->sw_format)) {
         ALOGV("getBufferVAAPI: Rejecting request with non-matching pixel format in VPP mode.");
         return AVERROR(ENOSYS);
