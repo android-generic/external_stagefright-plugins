@@ -1374,9 +1374,12 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     // we MUST return ENOSYS to let FFmpeg use its internal YUV pool for decoding.
     if (!forceAllocator) { 
         if (mUtils->getPixelFormatType() != PixelFormatType::YUV_420) {
+            const bool p010MinigbmPath =
+                    mUtils->getPixelFormat(false) == HAL_PIXEL_FORMAT_YCBCR_P010 &&
+                    hwfc->sw_format == AV_PIX_FMT_P010;
             if (hwfc->sw_format == AV_PIX_FMT_NV12 || 
                 hwfc->sw_format == AV_PIX_FMT_YUV420P ||
-                hwfc->sw_format == AV_PIX_FMT_P010) {
+                (hwfc->sw_format == AV_PIX_FMT_P010 && !p010MinigbmPath)) {
                 
                 ALOGV("getBufferVAAPI: Rejecting YUV request in RGB mode.");
                 return AVERROR(ENOSYS);
