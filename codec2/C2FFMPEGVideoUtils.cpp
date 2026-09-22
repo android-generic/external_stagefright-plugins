@@ -34,7 +34,7 @@ bool C2FFMPEGVideoUtils::isGrallocMinigbm() const {
 bool C2FFMPEGVideoUtils::shouldEnableCodec(const std::string codec, bool hwonly) const {
     using namespace ::android;
 
-    const std::string supported_codecs = base::GetProperty("ro.waydroid.hwcodecs", "");
+    const std::string supported_codecs = base::GetProperty("debug.ffmpeg-codec2.hwcodecs", "");
 
     // For MPEG-2/MPEG-4/H.263, always enable them unless hwonly is true
     if (codec.find("mpeg2") != std::string::npos) {
