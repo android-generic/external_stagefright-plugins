@@ -19,7 +19,9 @@
 #include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <android/hardware/graphics/common/1.2/types.h>
+#include <inttypes.h>
 #include <log/log.h>
+#include <unistd.h>
 #include <algorithm>
 
 #include <SimpleC2Interface.h>
@@ -1605,8 +1607,33 @@ c2_status_t C2FFMPEGVideoDecodeComponent::drain(
 // codec will stall.
 
 void C2FFMPEGVideoDecodeComponent::SurfaceDescriptor::set(const std::shared_ptr<C2GraphicBlock>& block) {
+    generation = 0;
+    igbpId = 0;
+    igbpSlot = 0;
+    uniqueId = 0;
     android::_UnwrapNativeCodec2GrallocMetadata(block->handle(),
             &width, &height, &format, &usage, &stride, &generation, &igbpId, &igbpSlot);
+
+    // BufferQueue-backed blocks carry a real IGBP identity after migration.
+    // Local / AHardwareBuffer pools often leave (id, gen, slot) all zero, which
+    // previously made every buffer collide on getId()==0 and busy-spin.
+    if (igbpId != 0 || (igbpSlot != 0 && igbpSlot != ~0u)) {
+        uniqueId = igbpId ^ (static_cast<uint64_t>(generation) << 32)
+                ^ static_cast<uint64_t>(igbpSlot);
+        return;
+    }
+
+    // Fall back to a stable per-allocation id from the wrapped native handle.
+    // C2Handle keeps native fds/ints at the front (ExtraData is appended), so the
+    // existing minigbm cast used for DRM-prime metadata is safe for cros->id.
+    const C2Handle* handle = block->handle();
+    if (handle != nullptr && handle->numFds > 0) {
+        auto* cros = reinterpret_cast<cros_gralloc_handle_t>(handle);
+        uniqueId = (static_cast<uint64_t>(cros->id) << 32)
+                ^ static_cast<uint32_t>(handle->data[0]);
+    } else {
+        uniqueId = reinterpret_cast<uintptr_t>(handle);
+    }
 }
 
 int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFrame* frame, bool forceAllocator) {
@@ -1648,6 +1675,7 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     c2_status_t err;
     std::shared_ptr<C2GraphicBlock> block;
     SurfaceDescriptor desc;
+    int busyRetries = 0;
 
     while (!block) {
         if (mAvailableSurfaces.empty()) {
@@ -1664,17 +1692,31 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
             if (s_it != mSurfaces.end()) {
                 auto h_it = mHeldSurfaces.find(s_it->second.surfaceId);
                 if (h_it != mHeldSurfaces.end()) {
-                    if (h_it->second) {
-                        // The driver is reusing a surface ID that we thought was still busy.
-                        // Trust the driver/FFmpeg and clear our stale reference.
-                        ALOGW("getBufferVAAPI[%p]: Surface %#x reused by driver, clearing stale block.",
-                              hwfc, h_it->first);
-                        h_it->second.reset();
-                    }
-
-                    if (mPendingSurfaces.find(h_it->first) != mPendingSurfaces.end()) {
-                         // Also clear pending if it exists
-                         mPendingSurfaces.erase(h_it->first);
+                    // Held entry with a live block means this VA surface is still
+                    // owned by an in-flight ffmpeg frame. Never destroy that block
+                    // (older "clearing stale block" path caused AHwb dealloc storms).
+                    // Held entry with an empty block means getOutputBufferVAAPI already
+                    // handed the gralloc buffer to the framework; queue the new fetch
+                    // until ffmpeg releases the surface.
+                    if (h_it->second
+                            || mPendingSurfaces.find(h_it->first) != mPendingSurfaces.end()) {
+                        if (++busyRetries > 64) {
+                            ALOGE("getBufferVAAPI[%p]: surface %#x busy too long "
+                                  "(id=%#" PRIx64 "); giving up this fetch.",
+                                  hwfc, h_it->first, desc.getId());
+                            return AVERROR(EAGAIN);
+                        }
+                        if ((busyRetries & 0xf) == 1) {
+                            ALOGW("getBufferVAAPI[%p]: surface %#x still busy "
+                                  "(live_block=%d pending=%d id=%#" PRIx64 "); retry fetch.",
+                                  hwfc, h_it->first,
+                                  h_it->second != nullptr,
+                                  mPendingSurfaces.count(h_it->first) != 0,
+                                  desc.getId());
+                        }
+                        block.reset();
+                        usleep(500);
+                        continue;
                     }
 #if DEBUG_FRAMES
                     ALOGD("getBufferVAAPI[%p]: saving pending block for surface %#x.",
@@ -1701,7 +1743,7 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     if (s_it != mSurfaces.end()) {
         if (s_it->second.width != mSurfaceWidth || s_it->second.height != mSurfaceHeight) {
 #if DEBUG_FRAMES
-            ALOGD("getBufferVAAPI[%p]: destroying incompatible surface %#x (%d x %d) for buffer %d (%d x %d).",
+            ALOGD("getBufferVAAPI[%p]: destroying incompatible surface %#x (%d x %d) for buffer %#" PRIx64 " (%d x %d).",
                   hwfc, s_it->second.surfaceId, s_it->second.width, s_it->second.height,
                   desc.getId(), desc.width, desc.height);
 #endif
@@ -1798,7 +1840,7 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
         }
 
 #if DEBUG_FRAMES
-        ALOGD("getBufferVAAPI[%p]: created surface %#x (%d x %d) for buffer %d",
+        ALOGD("getBufferVAAPI[%p]: created surface %#x (%d x %d) for buffer %#" PRIx64,
               hwfc, surfaceId, mSurfaceWidth, mSurfaceHeight, desc.getId());
 #endif
 
@@ -1820,10 +1862,10 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     frame->width = mSurfaceWidth;
     frame->height = mSurfaceHeight;
 
-    mHeldSurfaces.emplace(surfaceId, std::move(block));
+    mHeldSurfaces.insert_or_assign(surfaceId, std::move(block));
 
 #if DEBUG_FRAMES
-    ALOGD("getBufferVAAPI[%p]: using surface %#x (%d x %d) for buffer %d, held = %zd",
+    ALOGD("getBufferVAAPI[%p]: using surface %#x (%d x %d) for buffer %#" PRIx64 ", held = %zd",
           hwfc, surfaceId, mSurfaceWidth, mSurfaceHeight, desc.getId(), mHeldSurfaces.size());
 #endif
 

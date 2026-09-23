@@ -139,14 +139,17 @@ private:
         uint32_t generation;
         uint32_t igbpSlot;
         uint64_t igbpId;
+        // Stable key for mSurfaces. Prefer IGBP (id/gen/slot); fall back to
+        // native gralloc id/fd when the pool leaves IGBP fields unset (all 0).
+        uint64_t uniqueId;
         VASurfaceID surfaceId;
 
-        int getId() const { return igbpSlot; }
+        uint64_t getId() const { return uniqueId; }
         void set(const std::shared_ptr<C2GraphicBlock>& block);
     };
 
     std::shared_ptr<C2BlockPool> mBlockPool;
-    std::unordered_map<int, SurfaceDescriptor> mSurfaces;
+    std::unordered_map<uint64_t, SurfaceDescriptor> mSurfaces;
     std::unordered_map<VASurfaceID, std::shared_ptr<C2GraphicBlock>> mHeldSurfaces;
     std::unordered_map<VASurfaceID, std::shared_ptr<C2GraphicBlock>> mPendingSurfaces;
     std::unordered_map<VASurfaceID, std::shared_ptr<C2GraphicBlock>> mAvailableSurfaces;
