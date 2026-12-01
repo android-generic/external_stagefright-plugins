@@ -42,6 +42,8 @@
 #include "C2FFMPEGAudioDecodeInterface.h"
 #include "C2FFMPEGVideoDecodeComponent.h"
 #include "C2FFMPEGVideoDecodeInterface.h"
+#include "C2FFMPEGVideoEncodeComponent.h"
+#include "C2FFMPEGVideoEncodeInterface.h"
 #include "C2FFMPEGVideoUtils.h"
 
 // This is the absolute on-device path of the prebuild_etc module
@@ -89,6 +91,23 @@ static const C2FFMPEGComponentInfo kFFMPEGVideoComponents[] = {
 
 static const size_t kNumVideoComponents =
     (sizeof(kFFMPEGVideoComponents) / sizeof(kFFMPEGVideoComponents[0]));
+
+static const C2FFMPEGComponentInfo kFFMPEGVideoEncoderComponents[] = {
+    { "c2.ffmpeg.avc.encoder", MEDIA_MIMETYPE_VIDEO_AVC, AV_CODEC_ID_H264 },
+};
+
+static const size_t kNumVideoEncoderComponents =
+    (sizeof(kFFMPEGVideoEncoderComponents) / sizeof(kFFMPEGVideoEncoderComponents[0]));
+
+// Above c2.android.avc.encoder when VA-API encode is selected, below it otherwise
+// so screenrecord keeps the software encoder that mediaswcodec can actually run.
+static uint32_t ffmpegAvcEncoderRank() {
+    std::string mode = ::android::base::GetProperty("debug.ffmpeg-codec2.encoder", "software");
+    if (mode == "vaapi") {
+        return 0x400u;
+    }
+    return 0x40u;
+}
 
 static const C2FFMPEGComponentInfo kFFMPEGAudioComponents[] = {
     { "c2.ffmpeg.aac.decoder"   , MEDIA_MIMETYPE_AUDIO_AAC          , AV_CODEC_ID_AAC    },
@@ -174,6 +193,17 @@ public:
                 return C2_OK;
             }
         }
+        for (int i = 0; i < kNumVideoEncoderComponents; i++) {
+            auto info = &kFFMPEGVideoEncoderComponents[i];
+            if (name == info->name) {
+                if (!C2FFMPEGVideoEncodeComponent::isAvailable()) return C2_OMITTED;
+                component->reset();
+                *component = std::shared_ptr<C2Component>(
+                        new C2FFMPEGVideoEncodeComponent(
+                                info, std::make_shared<C2FFMPEGVideoEncodeInterface>(info, mReflectorHelper)));
+                return C2_OK;
+            }
+        }
         return C2_NOT_FOUND;
     }
 
@@ -202,6 +232,17 @@ public:
                 *interface = std::shared_ptr<C2ComponentInterface>(
                         new SimpleInterface<C2FFMPEGVideoDecodeInterface>(
                                 info->name, 0, std::make_shared<C2FFMPEGVideoDecodeInterface>(info, mReflectorHelper)));
+                return C2_OK;
+            }
+        }
+        for (int i = 0; i < kNumVideoEncoderComponents; i++) {
+            auto info = &kFFMPEGVideoEncoderComponents[i];
+            if (name == info->name) {
+                if (!C2FFMPEGVideoEncodeComponent::isAvailable()) return C2_OMITTED;
+                interface->reset();
+                *interface = std::shared_ptr<C2ComponentInterface>(
+                        new SimpleInterface<C2FFMPEGVideoEncodeInterface>(
+                                info->name, 0, std::make_shared<C2FFMPEGVideoEncodeInterface>(info, mReflectorHelper)));
                 return C2_OK;
             }
         }
@@ -242,6 +283,18 @@ public:
                     traits->rank = defaultRankVideo;
                     ret.push_back(traits);
                 }
+            }
+        }
+        if (C2FFMPEGVideoEncodeComponent::isAvailable()) {
+            uint32_t encoderRank = ffmpegAvcEncoderRank();
+            for (int i = 0; i < kNumVideoEncoderComponents; i++) {
+                auto traits = std::make_shared<C2Component::Traits>();
+                traits->name = kFFMPEGVideoEncoderComponents[i].name;
+                traits->domain = C2Component::DOMAIN_VIDEO;
+                traits->kind = C2Component::KIND_ENCODER;
+                traits->mediaType = kFFMPEGVideoEncoderComponents[i].mediaType;
+                traits->rank = encoderRank;
+                ret.push_back(traits);
             }
         }
         return ret;

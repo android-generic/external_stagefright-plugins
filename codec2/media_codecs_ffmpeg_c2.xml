@@ -214,4 +214,16 @@
             <Feature name="low-latency" />
         </MediaCodec>
     </Decoders>
+    <Encoders>
+        <MediaCodec name="c2.ffmpeg.avc.encoder" type="video/avc" >
+            <Alias name="OMX.ffmpeg.avc.encoder" />
+            <Limit name="size" min="2x2" max="4096x4096" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" min="1" max="2073600" />
+            <Limit name="bitrate" range="4096-100000000" />
+            <Limit name="frame-rate" range="1-240" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
+        </MediaCodec>
+    </Encoders>
 </MediaCodecs>

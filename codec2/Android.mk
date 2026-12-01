@@ -30,6 +30,8 @@ LOCAL_SRC_FILES := \
 	C2FFMPEGAudioDecodeInterface.cpp \
 	C2FFMPEGVideoDecodeComponent.cpp \
 	C2FFMPEGVideoDecodeInterface.cpp \
+	C2FFMPEGVideoEncodeComponent.cpp \
+	C2FFMPEGVideoEncodeInterface.cpp \
 	C2FFMPEGVideoUtils.cpp \
 	service.cpp
 LOCAL_SHARED_LIBRARIES := \
