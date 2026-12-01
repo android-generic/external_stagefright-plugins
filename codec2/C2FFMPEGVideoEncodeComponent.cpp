@@ -130,10 +130,13 @@ void C2FFMPEGVideoEncodeComponent::applyEncodeParams(uint32_t width, uint32_t he
         }
     }
     mCtx->gop_size = gop;
-    // Ignore failures: h264_vaapi has no x264 preset/tune.
-    av_opt_set(mCtx->priv_data, "preset", "veryfast", 0);
-    av_opt_set(mCtx->priv_data, "tune", "zerolatency", 0);
-    av_opt_set(mCtx->priv_data, "profile", "baseline", 0);
+    // Soft encoders only. h264_vaapi rejects x264-style preset/profile strings.
+    // openVaapi() calls this before mUseVaapi flips, so key off pix_fmt.
+    if (mCtx->pix_fmt != AV_PIX_FMT_VAAPI && mCtx->priv_data) {
+        av_opt_set(mCtx->priv_data, "preset", "veryfast", 0);
+        av_opt_set(mCtx->priv_data, "tune", "zerolatency", 0);
+        av_opt_set(mCtx->priv_data, "profile", "baseline", 0);
+    }
 }
 
 static bool isHardwareH264Name(const char *name) {
@@ -174,16 +177,16 @@ static bool vaapiEncodeDevicePresent() {
         return false;
     }
     std::vector<std::string> nodes;
-    std::string gbm = android::base::GetProperty("gralloc.gbm.device", "");
-    if (!gbm.empty()) {
-        nodes.push_back(gbm);
-    }
-    const char *fallback[] = {
+    const char *preferred[] = {
         "/dev/dri/renderD128", "/dev/dri/renderD129",
         "/dev/dri/card0", "/dev/dri/card1",
     };
-    for (const char *node : fallback) {
+    for (const char *node : preferred) {
         nodes.push_back(node);
+    }
+    std::string gbm = android::base::GetProperty("gralloc.gbm.device", "");
+    if (!gbm.empty()) {
+        nodes.push_back(gbm);
     }
     for (const std::string &node : nodes) {
         if (access(node.c_str(), F_OK) != 0) {
@@ -244,19 +247,20 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openSoftware(uint32_t width, uint32_t 
 
 c2_status_t C2FFMPEGVideoEncodeComponent::openVaapi(uint32_t width, uint32_t height) {
 #if CONFIG_VAAPI
+    // Prefer render nodes for encode; card nodes often open but then fail uploads.
     std::vector<std::string> nodes;
-    std::string gbm = android::base::GetProperty("gralloc.gbm.device", "");
-    if (!gbm.empty()) {
-        nodes.push_back(gbm);
-    }
-    const char *fallback[] = {
+    const char *preferred[] = {
         "/dev/dri/renderD128",
         "/dev/dri/renderD129",
         "/dev/dri/card0",
         "/dev/dri/card1",
     };
-    for (const char *node : fallback) {
+    for (const char *node : preferred) {
         nodes.push_back(node);
+    }
+    std::string gbm = android::base::GetProperty("gralloc.gbm.device", "");
+    if (!gbm.empty()) {
+        nodes.push_back(gbm);
     }
     for (const std::string &node : nodes) {
         if (access(node.c_str(), F_OK) != 0) {

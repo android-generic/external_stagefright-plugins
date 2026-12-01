@@ -99,14 +99,15 @@ static const C2FFMPEGComponentInfo kFFMPEGVideoEncoderComponents[] = {
 static const size_t kNumVideoEncoderComponents =
     (sizeof(kFFMPEGVideoEncoderComponents) / sizeof(kFFMPEGVideoEncoderComponents[0]));
 
-// Above c2.android.avc.encoder when VA-API encode is selected, below it otherwise
-// so screenrecord keeps the software encoder that mediaswcodec can actually run.
+// MediaCodec prefers lower rank. c2.android.avc.encoder is rank 512 on this
+// product: beat it when VA-API encode is selected, stay behind it otherwise so
+// screenrecord keeps the software encoder mediaswcodec can actually run.
 static uint32_t ffmpegAvcEncoderRank() {
     std::string mode = ::android::base::GetProperty("debug.ffmpeg-codec2.encoder", "software");
     if (mode == "vaapi") {
-        return 0x400u;
+        return 0x100u;
     }
-    return 0x40u;
+    return 0x400u;
 }
 
 static const C2FFMPEGComponentInfo kFFMPEGAudioComponents[] = {
