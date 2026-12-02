@@ -17,6 +17,8 @@
 service android-hardware-media-c2-hal /vendor/bin/hw/android.hardware.media.c2-ffmpeg-service
     class hal
     user mediacodec
-    group camera mediadrm drmrpc
+    group camera mediadrm drmrpc graphics
     ioprio rt 4
     task_profiles ProcessCapacityHigh
+    setenv LIBVA_DRIVERS_PATH /vendor/lib64
+    setenv LIBVA_DRIVER_NAME iHD
