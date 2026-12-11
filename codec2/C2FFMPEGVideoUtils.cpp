@@ -73,7 +73,8 @@ bool C2FFMPEGVideoUtils::isPixelFormatYUV420() const {
 }
 
 bool C2FFMPEGVideoUtils::isVPPMode() const {
-    return (mUseDrmPrime && getPixelFormatType() != PixelFormatType::YUV_420
+    const bool useDrm = base::GetBoolProperty("debug.ffmpeg-codec2.hwaccel.drm", mUseDrmPrime);
+    return (useDrm && getPixelFormatType() != PixelFormatType::YUV_420
             && getPixelFormatType() != PixelFormatType::YUV_420_P010);
 }
 
@@ -95,7 +96,10 @@ uint32_t C2FFMPEGVideoUtils::getBitDepth() const {
 }
 
 PixelFormatType C2FFMPEGVideoUtils::getPixelFormatType() const {
-    auto it = mPixelFormatMap.find(mOverridePixelFormat);
+    /* Re-read each call so codec2-smoke can setprop without restarting the HAL. */
+    const std::string overrideFmt =
+            base::GetProperty("debug.ffmpeg-codec2.pixel_format", mOverridePixelFormat);
+    auto it = mPixelFormatMap.find(overrideFmt);
     return (it != mPixelFormatMap.end()) ? it->second : PixelFormatType::UNKNOWN;
 }
 
