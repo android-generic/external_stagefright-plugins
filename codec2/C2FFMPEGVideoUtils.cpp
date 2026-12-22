@@ -20,9 +20,31 @@
 
 namespace android {
 
+namespace {
+
+/*
+ * Pixel format override, in order of precedence:
+ *
+ *   vendor.ffmpeg-codec2.pixel_format    runtime override (e.g. settings UI)
+ *   persist.ffmpeg-codec2.pixel_format   GPU/gralloc baseline set by init.sh
+ *   YUV_420                              built-in default
+ *
+ * base::GetProperty() treats an empty property the same as an unset one, so
+ * clearing the runtime override cleanly falls back to the init.sh baseline.
+ */
+std::string getPixelFormatOverride() {
+    std::string value = base::GetProperty("vendor.ffmpeg-codec2.pixel_format", "");
+    if (value.empty()) {
+        value = base::GetProperty("persist.ffmpeg-codec2.pixel_format", "YUV_420");
+    }
+    return value;
+}
+
+} // namespace
+
 C2FFMPEGVideoUtils::C2FFMPEGVideoUtils()
     : mSwapVAColorRGB(base::GetBoolProperty("persist.ffmpeg-codec2.vaapi_rgb_swap_color", false)),
-      mOverridePixelFormat(base::GetProperty("persist.ffmpeg-codec2.pixel_format", "YUV_420")),
+      mOverridePixelFormat(getPixelFormatOverride()),
       mGrallocName(base::GetProperty("ro.hardware.gralloc", "default")) {
 }
 

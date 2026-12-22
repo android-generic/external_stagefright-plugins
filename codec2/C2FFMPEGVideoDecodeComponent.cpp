@@ -56,7 +56,10 @@ typedef struct {
 namespace android {
 
 static int getDeinterlaceMode() {
-    std::string prop = base::GetProperty("debug.ffmpeg-codec2.deinterlace", "auto");
+    std::string prop = base::GetProperty("vendor.ffmpeg-codec2.deinterlace", "");
+    if (prop.empty()) {
+        prop = base::GetProperty("debug.ffmpeg-codec2.deinterlace", "auto");
+    }
 
     if (prop == "auto") {
         return DEINTERLACE_MODE_AUTO;
@@ -136,7 +139,11 @@ c2_status_t C2FFMPEGVideoDecodeComponent::initDecoder() {
         mCtx->codec_id = (enum AVCodecID)codecInfo->codec_id;
     }
 
-    mUseDrmPrime = base::GetBoolProperty("debug.ffmpeg-codec2.hwaccel.drm", true);
+    if (!base::GetProperty("vendor.ffmpeg-codec2.hwaccel.drm", "").empty()) {
+        mUseDrmPrime = base::GetBoolProperty("vendor.ffmpeg-codec2.hwaccel.drm", true);
+    } else {
+        mUseDrmPrime = base::GetBoolProperty("debug.ffmpeg-codec2.hwaccel.drm", true);
+    }
     mDeinterlaceMode = getDeinterlaceMode();
     mDeinterlaceIndicator = 0;
 
@@ -172,9 +179,16 @@ c2_status_t C2FFMPEGVideoDecodeComponent::openDecoder() {
     mCtx->skip_idct         = AVDISCARD_DEFAULT;
     mCtx->skip_loop_filter  = AVDISCARD_DEFAULT;
     mCtx->error_concealment = 3;
-    mCtx->thread_count      = base::GetIntProperty("debug.ffmpeg-codec2.threads", 0);
+    if (!base::GetProperty("vendor.ffmpeg-codec2.threads", "").empty()) {
+        mCtx->thread_count  = base::GetIntProperty("vendor.ffmpeg-codec2.threads", 0);
+    } else {
+        mCtx->thread_count  = base::GetIntProperty("debug.ffmpeg-codec2.threads", 0);
+    }
 
-    if (base::GetBoolProperty("debug.ffmpeg-codec2.fast", false)) {
+    bool fastDecode = !base::GetProperty("vendor.ffmpeg-codec2.fast", "").empty()
+            ? base::GetBoolProperty("vendor.ffmpeg-codec2.fast", false)
+            : base::GetBoolProperty("debug.ffmpeg-codec2.fast", false);
+    if (fastDecode) {
         mCtx->flags2 |= AV_CODEC_FLAG2_FAST;
     }
 
@@ -447,9 +461,11 @@ c2_status_t C2FFMPEGVideoDecodeComponent::deinterlaceFrame(bool* hasPicture) {
         args.clear();
 #if CONFIG_VAAPI
         if (args.empty() && mFrame->format == AV_PIX_FMT_VAAPI) {
-            args = base::StringPrintf(
-                    "deinterlace_vaapi=mode=%s",
-                    base::GetProperty("debug.ffmpeg-codec2.deinterlace.vaapi", "default").c_str());
+            std::string mode = base::GetProperty("vendor.ffmpeg-codec2.deinterlace.vaapi", "");
+            if (mode.empty()) {
+                mode = base::GetProperty("debug.ffmpeg-codec2.deinterlace.vaapi", "default");
+            }
+            args = base::StringPrintf("deinterlace_vaapi=mode=%s", mode.c_str());
         }
 #endif
         if (args.empty()) {
