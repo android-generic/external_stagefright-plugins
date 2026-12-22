@@ -179,7 +179,9 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
     }
 
     else {
-        int nthreads = base::GetIntProperty("debug.ffmpeg-codec2.threads", 0);
+        int nthreads = !base::GetProperty("vendor.ffmpeg-codec2.threads", "").empty()
+                ? base::GetIntProperty("vendor.ffmpeg-codec2.threads", 0)
+                : base::GetIntProperty("debug.ffmpeg-codec2.threads", 0);
 
         if (nthreads <= 0) {
             nthreads = std::thread::hardware_concurrency();

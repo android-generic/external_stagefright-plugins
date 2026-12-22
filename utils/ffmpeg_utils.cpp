@@ -167,14 +167,15 @@ static int parseLogLevel(const char* s) {
 
 /**
  * To set ffmpeg log level, type this command on the console before starting playback:
- *     setprop debug.ffmpeg.loglevel [quiet|panic|fatal|error|warning|info|verbose|debug|trace]
+ *     setprop vendor.ffmpeg.loglevel [quiet|panic|fatal|error|warning|info|verbose|debug|trace]
 */
 __attribute__((constructor))
 static void initFFmpeg()
 {
     char pval[PROPERTY_VALUE_MAX];
 
-    if (property_get("debug.ffmpeg.loglevel", pval, "info")) {
+    if (property_get("vendor.ffmpeg.loglevel", pval, "") > 0 ||
+        property_get("debug.ffmpeg.loglevel", pval, "info") > 0) {
         av_log_set_level(parseLogLevel(pval));
     } else {
         av_log_set_level(AV_LOG_INFO);

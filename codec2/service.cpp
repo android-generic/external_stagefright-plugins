@@ -182,10 +182,25 @@ public:
     virtual std::vector<std::shared_ptr<const C2Component::Traits>>
             listComponents() override {
         std::vector<std::shared_ptr<const C2Component::Traits>> ret;
-        // FIXME: Prefer OMX codecs for the time being...
-        uint32_t defaultRank = ::android::base::GetUintProperty("debug.ffmpeg-codec2.rank", 0x110u);
-        uint32_t defaultRankAudio = ::android::base::GetUintProperty("debug.ffmpeg-codec2.rank.audio", defaultRank);
-        uint32_t defaultRankVideo = ::android::base::GetUintProperty("debug.ffmpeg-codec2.rank.video", defaultRank);
+        // Rank 0 so that c2.ffmpeg outranks the codecs registered through the
+        // legacy OMX store. Those are given rank 8 for audio and 512 for
+        // video in C2Store.cpp, and component selection sorts on a lower
+        // rank being better (FilterWrapper.cpp). The previous default of
+        // 0x110 (272) therefore already lost every audio comparison and
+        // carried a "prefer OMX codecs for the time being" FIXME that no
+        // longer describes what this build wants.
+        auto getRankProperty = [](const char* primary, const char* fallback, uint32_t def) -> uint32_t {
+            if (!::android::base::GetProperty(primary, "").empty()) {
+                return ::android::base::GetUintProperty(primary, def);
+            }
+            return ::android::base::GetUintProperty(fallback, def);
+        };
+        uint32_t defaultRank = getRankProperty(
+                "vendor.ffmpeg-codec2.rank", "debug.ffmpeg-codec2.rank", 0u);
+        uint32_t defaultRankAudio = getRankProperty(
+                "vendor.ffmpeg-codec2.rank.audio", "debug.ffmpeg-codec2.rank.audio", defaultRank);
+        uint32_t defaultRankVideo = getRankProperty(
+                "vendor.ffmpeg-codec2.rank.video", "debug.ffmpeg-codec2.rank.video", defaultRank);
         ALOGD("listComponents: defaultRank=%x, defaultRankAudio=%x, defaultRankVideo=%x",
               defaultRank, defaultRankAudio, defaultRankVideo);
 #define RANK_DISABLED 0xFFFFFFFF
