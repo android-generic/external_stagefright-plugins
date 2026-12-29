@@ -79,6 +79,9 @@ OMX_ERRORTYPE FFmpegOMXPlugin::makeComponentInstance(
 
 OMX_ERRORTYPE FFmpegOMXPlugin::destroyComponentInstance(
         OMX_COMPONENTTYPE *component) {
+    if (component == NULL || component->pComponentPrivate == NULL) {
+        return OMX_ErrorInvalidComponent;
+    }
     SoftOMXComponent *me =
         (SoftOMXComponent *)
             ((OMX_COMPONENTTYPE *)component)->pComponentPrivate;
@@ -94,16 +97,20 @@ OMX_ERRORTYPE FFmpegOMXPlugin::destroyComponentInstance(
 
 OMX_ERRORTYPE FFmpegOMXPlugin::enumerateComponents(
         OMX_STRING name,
-        size_t /* size */,
+        size_t size,
         OMX_U32 index) {
     if (index >= kNumComponents) {
         return OMX_ErrorNoMore;
     }
 
+    if (name == NULL || size == 0) {
+        return OMX_ErrorBadParameter;
+    }
+
     if (index < kNumAudioComponents) {
-        strcpy(name, kAudioComponents[index].mName);
+        snprintf(name, size, "%s", kAudioComponents[index].mName);
     } else {
-        strcpy(name, kVideoComponents[index - kNumAudioComponents].mName);
+        snprintf(name, size, "%s", kVideoComponents[index - kNumAudioComponents].mName);
     }
 
     return OMX_ErrorNone;
