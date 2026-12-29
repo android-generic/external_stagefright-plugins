@@ -36,8 +36,6 @@ int ffmpeg_hwaccel_init(AVCodecContext *avctx) {
             continue;
         }
 
-        // Use refcounted frames.
-        av_opt_set_int(avctx, "refcounted_frames", 1, 0);
         // Don't use multithreading.
         avctx->thread_count = 1;
 
@@ -88,27 +86,32 @@ int ffmpeg_hwaccel_get_frame(AVCodecContext *avctx __unused, AVFrame *frame) {
     //    would be successful (and if it fails, then method 3 will also
     //    likely fail).
 
-    // YUV420P mapping (slower)
+    // Try YUV420P first, then fall back to native hardware sw_format (e.g. NV12/P010)
+    // so 10-bit surfaces and drivers without YUV420P vaGetImage conversion still work.
+    const enum AVPixelFormat fmts[] = { AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE };
 
-    output->format = AV_PIX_FMT_YUV420P;
-
-    err = av_hwframe_map(output, frame, AV_HWFRAME_MAP_READ);
-    if (err == 0) {
-        goto finish;
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        output->format = fmts[i];
+        err = av_hwframe_map(output, frame, AV_HWFRAME_MAP_READ);
+        if (err == 0) {
+            goto finish;
+        }
+        av_frame_unref(output);
     }
-    av_frame_unref(output);
 
     // HW frame download (slowest)
-
-    output->format = AV_PIX_FMT_YUV420P;
-
-    err = av_hwframe_transfer_data(output, frame, 0);
-    if (err < 0) {
-        ALOGE("ffmpeg_hwaccel_get_frame failed to transfer data: %s (%08x)",
-              av_err2str(err), err);
-        goto fail;
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        output->format = fmts[i];
+        err = av_hwframe_transfer_data(output, frame, 0);
+        if (err == 0) {
+            goto finish;
+        }
+        av_frame_unref(output);
     }
-    goto finish;
+
+    ALOGE("ffmpeg_hwaccel_get_frame failed to transfer data: %s (%08x)",
+          av_err2str(err), err);
+    goto fail;
 
 finish:
     err = av_frame_copy_props(output, frame);

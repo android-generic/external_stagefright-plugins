@@ -87,10 +87,16 @@ media_status_t setAVCFormat(AVCodecParameters *avpar, AMediaFormat *meta)
 {
     ALOGV("AVC");
 
-    CHECK_GT(avpar->extradata_size, 0);
-    CHECK_EQ((int)avpar->extradata[0], 1); //configurationVersion
+    if (!avpar->extradata || avpar->extradata_size <= 0 || avpar->extradata[0] != 1) {
+        ALOGE("AVC extradata invalid (size=%d)", avpar->extradata_size);
+        return AMEDIA_ERROR_MALFORMED;
+    }
 
     if (avpar->width == 0 || avpar->height == 0) {
+         if (avpar->extradata_size <= 8) {
+             ALOGE("AVC extradata too short to parse dimensions (size=%d)", avpar->extradata_size);
+             return AMEDIA_ERROR_MALFORMED;
+         }
          int32_t width, height;
          sp<ABuffer> seqParamSet = new ABuffer(avpar->extradata_size - 8);
          memcpy(seqParamSet->data(), avpar->extradata + 8, avpar->extradata_size - 8);
@@ -110,7 +116,10 @@ media_status_t setH264Format(AVCodecParameters *avpar, AMediaFormat *meta)
 {
     ALOGV("H264");
 
-    CHECK_NE((int)avpar->extradata[0], 1); //configurationVersion
+    if (!avpar->extradata || avpar->extradata_size <= 0 || avpar->extradata[0] == 1) {
+        ALOGE("H264 extradata invalid (size=%d)", avpar->extradata_size);
+        return AMEDIA_ERROR_MALFORMED;
+    }
 
     if (!MakeAVCCodecSpecificData(meta, avpar->extradata, avpar->extradata_size))
       return AMEDIA_ERROR_UNKNOWN;
@@ -122,11 +131,13 @@ media_status_t setMPEG4Format(AVCodecParameters *avpar, AMediaFormat *meta)
 {
     ALOGV("MPEG4");
 
-    sp<ABuffer> csd = new ABuffer(avpar->extradata_size);
-    memcpy(csd->data(), avpar->extradata, avpar->extradata_size);
-    sp<ABuffer> esds = MakeMPEGVideoESDS(csd);
-
-    AMediaFormat_setBuffer(meta, AMEDIAFORMAT_KEY_ESDS, esds->data(), esds->size());
+    if (avpar->extradata && avpar->extradata_size > 0 &&
+        static_cast<size_t>(avpar->extradata_size) <= 0x3fffu - 22) {
+        sp<ABuffer> csd = new ABuffer(avpar->extradata_size);
+        memcpy(csd->data(), avpar->extradata, avpar->extradata_size);
+        sp<ABuffer> esds = MakeMPEGVideoESDS(csd);
+        AMediaFormat_setBuffer(meta, AMEDIAFORMAT_KEY_ESDS, esds->data(), esds->size());
+    }
 
     int divxVersion = getDivXVersion(avpar);
     if (divxVersion >= 0) {
@@ -151,11 +162,13 @@ media_status_t setMPEG2VIDEOFormat(AVCodecParameters *avpar, AMediaFormat *meta)
 {
     ALOGV("MPEG%uVIDEO", avpar->codec_id == AV_CODEC_ID_MPEG2VIDEO ? 2 : 1);
 
-    sp<ABuffer> csd = new ABuffer(avpar->extradata_size);
-    memcpy(csd->data(), avpar->extradata, avpar->extradata_size);
-    sp<ABuffer> esds = MakeMPEGVideoESDS(csd);
-
-    AMediaFormat_setBuffer(meta, AMEDIAFORMAT_KEY_ESDS, esds->data(), esds->size());
+    if (avpar->extradata && avpar->extradata_size > 0 &&
+        static_cast<size_t>(avpar->extradata_size) <= 0x3fffu - 22) {
+        sp<ABuffer> csd = new ABuffer(avpar->extradata_size);
+        memcpy(csd->data(), avpar->extradata, avpar->extradata_size);
+        sp<ABuffer> esds = MakeMPEGVideoESDS(csd);
+        AMediaFormat_setBuffer(meta, AMEDIAFORMAT_KEY_ESDS, esds->data(), esds->size());
+    }
     AMediaFormat_setString(meta, AMEDIAFORMAT_KEY_MIME, MEDIA_MIMETYPE_VIDEO_MPEG2);
 
     return AMEDIA_OK;
@@ -428,10 +441,17 @@ media_status_t setFLACFormat(AVCodecParameters *avpar, AMediaFormat *meta)
 
     AMediaFormat_setString(meta, AMEDIAFORMAT_KEY_MIME, MEDIA_MIMETYPE_AUDIO_FLAC);
 
+    if (!avpar->extradata || avpar->extradata_size < 10) {
+        ALOGE("Invalid extradata in FLAC file! (size=%d)", avpar->extradata_size);
+        return AMEDIA_ERROR_UNKNOWN;
+    }
+
     // The ffmpeg FLAC format only provides the STREAMINFO as extradata. The ffmpeg FLAC codec
     // can work with either the STREAMINFO, or the full header (magic sequence + metadata block
     // header + STREAMINFO). But the Google FLAC codec only support the latter. For better
     // compatibility, always include the magic sequence and metadata block header.
+    const uint8_t *streaminfo = avpar->extradata;
+    int streaminfo_size = avpar->extradata_size;
     if (avpar->extradata_size == FLAC_METADATA_STREAMINFO_SIZE) {
         sp<ABuffer> csd = new ABuffer(avpar->extradata_size + 8);
         memcpy(csd->data(), "fLaC\x80\x00\x00\x22", 8);
@@ -439,14 +459,13 @@ media_status_t setFLACFormat(AVCodecParameters *avpar, AMediaFormat *meta)
         AMediaFormat_setBuffer(meta, "raw-codec-specific-data", csd->data(), csd->size());
     } else {
         AMediaFormat_setBuffer(meta, "raw-codec-specific-data", avpar->extradata, avpar->extradata_size);
+        if (avpar->extradata_size >= 18 && memcmp(avpar->extradata, "fLaC", 4) == 0) {
+            streaminfo += 8;
+            streaminfo_size -= 8;
+        }
     }
 
-    if (avpar->extradata_size < 10) {
-        ALOGE("Invalid extradata in FLAC file! (size=%d)", avpar->extradata_size);
-        return AMEDIA_ERROR_UNKNOWN;
-    }
-
-    ABitReader br(avpar->extradata, avpar->extradata_size);
+    ABitReader br(streaminfo, streaminfo_size);
     int32_t minBlockSize = br.getBits(16);
     int32_t maxBlockSize = br.getBits(16);
     int32_t minFrameSize = br.getBits(24);
@@ -478,13 +497,14 @@ media_status_t convertNal2AnnexB(uint8_t *dst, size_t dst_size,
             dst[i] = 0;
         }
         dst[nal_len_size - 1] = 1;
+        dst += nal_len_size;
+        src += nal_len_size;
+        src_size -= nal_len_size;
+
         if (nal_len > INT_MAX || nal_len > src_size) {
             status = AMEDIA_ERROR_MALFORMED;
             break;
         }
-        dst += nal_len_size;
-        src += nal_len_size;
-        src_size -= nal_len_size;
 
         memcpy(dst, src, nal_len);
 
