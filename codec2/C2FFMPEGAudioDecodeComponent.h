@@ -57,7 +57,8 @@ private:
     c2_status_t processCodecConfig(C2ReadView* inBuffer);
     c2_status_t sendInputBuffer(C2ReadView* inBuffer, int64_t timestamp);
     c2_status_t receiveFrame(bool* hasFrame);
-    c2_status_t getOutputBuffer(C2WriteView* outBuffer);
+    c2_status_t ensureSwrContext();
+    c2_status_t getOutputBuffer(C2WriteView* outBuffer, int maxOutSamples, int* outSamples);
     void updateAudioParameters();
 
 private:

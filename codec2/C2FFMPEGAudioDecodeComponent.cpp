@@ -72,12 +72,17 @@ c2_status_t CodecHelper::onCodecConfig(AVCodecContext* mCtx, C2ReadView* inBuffe
 #if DEBUG_EXTRADATA
     ALOGD("CodecHelper::onCodecConfig: add = %u, current = %d", add_extradata_size, orig_extradata_size);
 #endif
-    mCtx->extradata_size += add_extradata_size;
-    mCtx->extradata = (uint8_t *) realloc(mCtx->extradata, mCtx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (! mCtx->extradata) {
+    if (add_extradata_size <= 0) {
+        return C2_OK;
+    }
+    int new_extradata_size = orig_extradata_size + add_extradata_size;
+    uint8_t* new_extradata = (uint8_t *) av_realloc(mCtx->extradata, new_extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (! new_extradata) {
         ALOGE("CodecHelper::onCodecConfig: ffmpeg audio decoder failed to alloc extradata memory.");
         return C2_NO_MEMORY;
     }
+    mCtx->extradata = new_extradata;
+    mCtx->extradata_size = new_extradata_size;
     memcpy(mCtx->extradata + orig_extradata_size, inBuffer->data(), add_extradata_size);
     memset(mCtx->extradata + mCtx->extradata_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
@@ -129,6 +134,11 @@ c2_status_t VorbisCodecHelper::onCodecConfig(AVCodecContext* mCtx __unused, C2Re
     const uint8_t* data = inBuffer->data();
     int len = inBuffer->capacity();
     int index = 0;
+
+    if (!data || len <= 0) {
+        ALOGE("VorbisCodecHelper::onCodecConfig: empty vorbis codec config");
+        return C2_BAD_VALUE;
+    }
 
     switch (data[0]) {
         case 1: index = 0; break;
@@ -216,7 +226,8 @@ C2FFMPEGAudioDecodeComponent::C2FFMPEGAudioDecodeComponent(
       mSwrCtx(NULL),
       mTargetSampleFormat(AV_SAMPLE_FMT_NONE),
       mTargetSampleRate(44100),
-      mTargetChannels(1) {
+      mTargetChannels(1),
+      mCodecHelper(NULL) {
     ALOGD("C2FFMPEGAudioDecodeComponent: mediaType = %s", componentInfo->mediaType);
 }
 
@@ -270,7 +281,11 @@ c2_status_t C2FFMPEGAudioDecodeComponent::openDecoder() {
         return C2_OK;
     }
 
-    mCodecHelper->onOpen(mCtx);
+    c2_status_t helperErr = mCodecHelper->onOpen(mCtx);
+    if (helperErr != C2_OK) {
+        ALOGE("openDecoder: codec helper onOpen failed (%d)", helperErr);
+        return helperErr;
+    }
 
     // Find decoder
     mCtx->codec = avcodec_find_decoder(mCtx->codec_id);
@@ -376,7 +391,14 @@ c2_status_t C2FFMPEGAudioDecodeComponent::sendInputBuffer(
     av_packet_unref(mPacket);
 
     if (err < 0) {
-        ALOGE("sendInputBuffer: failed to send data to decoder err = %d", err);
+        if (err == AVERROR(EAGAIN)) {
+            return C2_BAD_STATE;
+        }
+        if (err == AVERROR_EOF && !inBuffer) {
+            return C2_OK;
+        }
+        ALOGE("sendInputBuffer: failed to send data to decoder err = %s (%d)",
+              av_err2str(err), err);
         // Don't report error to client.
     }
 
@@ -398,7 +420,7 @@ c2_status_t C2FFMPEGAudioDecodeComponent::receiveFrame(bool* hasFrame) {
     return C2_OK;
 }
 
-c2_status_t C2FFMPEGAudioDecodeComponent::getOutputBuffer(C2WriteView* outBuffer) {
+c2_status_t C2FFMPEGAudioDecodeComponent::ensureSwrContext() {
     if (! mSwrCtx ||
         mSwrCtx->in_sample_fmt != mFrame->format ||
         mSwrCtx->in_sample_rate != mFrame->sample_rate ||
@@ -419,7 +441,7 @@ c2_status_t C2FFMPEGAudioDecodeComponent::getOutputBuffer(C2WriteView* outBuffer
                             0, NULL);
         av_channel_layout_uninit(&newLayout);
         if (! mSwrCtx || swr_init(mSwrCtx) < 0) {
-            ALOGE("getOutputBuffer: cannot create audio converter - sr=%d, ch=%d, fmt=%s => sr=%d, ch=%d, fmt=%s",
+            ALOGE("ensureSwrContext: cannot create audio converter - sr=%d, ch=%d, fmt=%s => sr=%d, ch=%d, fmt=%s",
                   mFrame->sample_rate, mFrame->ch_layout.nb_channels, av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
                   mTargetSampleRate, mTargetChannels, av_get_sample_fmt_name(mTargetSampleFormat));
             if (mSwrCtx) {
@@ -428,25 +450,29 @@ c2_status_t C2FFMPEGAudioDecodeComponent::getOutputBuffer(C2WriteView* outBuffer
             return C2_NO_MEMORY;
         }
 
-        ALOGD("getOutputBuffer: created audio converter - sr=%d, ch=%d, fmt=%s => sr=%d, ch=%d, fmt=%s",
+        ALOGD("ensureSwrContext: created audio converter - sr=%d, ch=%d, fmt=%s => sr=%d, ch=%d, fmt=%s",
               mFrame->sample_rate, mFrame->ch_layout.nb_channels, av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
               mTargetSampleRate, mTargetChannels, av_get_sample_fmt_name(mTargetSampleFormat));
     }
 
+    return C2_OK;
+}
+
+c2_status_t C2FFMPEGAudioDecodeComponent::getOutputBuffer(
+        C2WriteView* outBuffer, int maxOutSamples, int* outSamples) {
     uint8_t* out[1] = { outBuffer->data() };
-    int ret = swr_convert(mSwrCtx, out, mFrame->nb_samples, (const uint8_t**)mFrame->extended_data, mFrame->nb_samples);
+    int ret = swr_convert(mSwrCtx, out, maxOutSamples, (const uint8_t**)mFrame->extended_data, mFrame->nb_samples);
 
     if (ret < 0) {
-        ALOGE("getOutputBuffer: audio conversion failed");
+        ALOGE("getOutputBuffer: audio conversion failed (%s)", av_err2str(ret));
         return C2_CORRUPTED;
-    } else if (ret != mFrame->nb_samples) {
-        ALOGW("getOutputBuffer: audio conversion truncated!");
     }
+    *outSamples = ret;
 
 #if DEBUG_FRAMES
-    ALOGD("getOutputBuffer: audio converted - sr=%d, ch=%d, fmt=%s, #=%d => sr=%d, ch=%d, fmt=%s, #=%d(%d)",
+    ALOGD("getOutputBuffer: audio converted - sr=%d, ch=%d, fmt=%s, #=%d => sr=%d, ch=%d, fmt=%s, #=%d(%u)",
           mFrame->sample_rate, mFrame->ch_layout.nb_channels, av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format), mFrame->nb_samples,
-          mTargetSampleRate, mTargetChannels, av_get_sample_fmt_name(mTargetSampleFormat), mFrame->nb_samples, outBuffer->capacity());
+          mTargetSampleRate, mTargetChannels, av_get_sample_fmt_name(mTargetSampleFormat), ret, outBuffer->capacity());
 #endif
 
     return C2_OK;
@@ -481,12 +507,18 @@ void C2FFMPEGAudioDecodeComponent::onRelease() {
 
 c2_status_t C2FFMPEGAudioDecodeComponent::onFlush_sm() {
     ALOGD("onFlush_sm");
+    if (mFrame) {
+        av_frame_unref(mFrame);
+    }
+    if (mSwrCtx) {
+        swr_free(&mSwrCtx);
+    }
     if (mCtx && avcodec_is_open(mCtx)) {
         // Make sure that the next buffer output does not still
         // depend on fragments from the last one decoded.
         avcodec_flush_buffers(mCtx);
-        mEOSSignalled = false;
     }
+    mEOSSignalled = false;
     return C2_OK;
 }
 
@@ -551,13 +583,36 @@ void C2FFMPEGAudioDecodeComponent::process(
             }
         }
 
-        err = sendInputBuffer(&rView, work->input.ordinal.timestamp.peekll());
-        if (err != C2_OK) {
-            work->result = err;
-            return;
-        }
+        bool inputConsumed = false;
+        bool drainSent = !eos || inSize == 0;
+        bool outputAvailable = true;
 
-        while (true) {
+        while (!inputConsumed || !drainSent || outputAvailable) {
+            if (!inputConsumed) {
+                err = sendInputBuffer(inSize ? &rView : NULL, work->input.ordinal.timestamp.peekll());
+                if (err == C2_OK) {
+                    inputConsumed = true;
+                    outputAvailable = true;
+                    work->input.buffers.clear();
+                } else if (err != C2_BAD_STATE) {
+                    work->result = err;
+                    return;
+                }
+            } else if (!drainSent && !outputAvailable) {
+                err = sendInputBuffer(NULL, 0);
+                if (err == C2_OK) {
+                    drainSent = true;
+                    outputAvailable = true;
+                } else if (err != C2_BAD_STATE) {
+                    work->result = err;
+                    return;
+                }
+            }
+
+            if (!outputAvailable) {
+                continue;
+            }
+
             hasFrame = false;
             err = receiveFrame(&hasFrame);
             if (err != C2_OK) {
@@ -566,7 +621,14 @@ void C2FFMPEGAudioDecodeComponent::process(
             }
 
             if (! hasFrame) {
-                break;
+                outputAvailable = false;
+                continue;
+            }
+
+            if (mFrame->nb_samples <= 0 || mFrame->ch_layout.nb_channels <= 0) {
+                ALOGW("process: skipping empty/invalid audio frame (samples=%d, ch=%d)",
+                      mFrame->nb_samples, mFrame->ch_layout.nb_channels);
+                continue;
             }
 
 #if DEBUG_FRAMES
@@ -578,24 +640,33 @@ void C2FFMPEGAudioDecodeComponent::process(
             // Always target the sample format on output port. Even if we can trigger a config update
             // for the sample format, Android does not support planar formats, so if the codec uses
             // such format (e.g. AC3), conversion is needed. Technically we can limit the conversion to
-            // planer->packed, but that means Android would also do its own conversion to the wanted
+            // planar->packed, but that means Android would also do its own conversion to the wanted
             // format on output port. To avoid double conversion, target directly the wanted format.
 
             bool needConfigUpdate = (mFrame->sample_rate != mTargetSampleRate ||
                                      mFrame->ch_layout.nb_channels != mTargetChannels);
-            bool needResampling = (needConfigUpdate ||
-                                   mFrame->format != mTargetSampleFormat ||
-                                   // We only support sending audio data to Android in native order.
-                                   mFrame->ch_layout.order != AV_CHANNEL_ORDER_NATIVE);
 
             if (needConfigUpdate) {
                 ALOGD("process: audio params changed - sr=%d, ch=%d, fmt=%s => sr=%d, ch=%d, fmt=%s",
                       mTargetSampleRate, mTargetChannels, av_get_sample_fmt_name(mTargetSampleFormat),
                       mFrame->sample_rate, mFrame->ch_layout.nb_channels, av_get_sample_fmt_name(mTargetSampleFormat));
 
-                if (work->worklets.front()->output.buffers.size() > 0) {
-                    // Not sure if this would ever happen, nor how to handle it...
-                    ALOGW("process: audio params changed with non empty output buffers pending");
+                // Flush any previously buffered output frame before updating audio format.
+                if (!work->worklets.front()->output.buffers.empty()) {
+                    auto prevBuffer = std::move(work->worklets.front()->output.buffers.front());
+                    work->worklets.front()->output.buffers.clear();
+                    c2_cntr64_t prevTs = work->worklets.front()->output.ordinal.timestamp;
+                    auto fillPrevWork = [prevBuffer, prevTs, &work](const std::unique_ptr<C2Work>& clone) {
+                        clone->worklets.front()->output.configUpdate = std::move(work->worklets.front()->output.configUpdate);
+                        clone->worklets.front()->output.buffers.clear();
+                        clone->worklets.front()->output.buffers.push_back(prevBuffer);
+                        clone->worklets.front()->output.ordinal = clone->input.ordinal;
+                        clone->worklets.front()->output.ordinal.timestamp = prevTs;
+                        clone->worklets.front()->output.flags = C2FrameData::FLAG_INCOMPLETE;
+                        clone->workletsProcessed = 1u;
+                        clone->result = C2_OK;
+                    };
+                    cloneAndSend(work->input.ordinal.frameIndex.peeku(), work, fillPrevWork);
                 }
 
                 C2StreamSampleRateInfo::output sampleRate(0u, mFrame->sample_rate);
@@ -614,13 +685,39 @@ void C2FFMPEGAudioDecodeComponent::process(
                 }
             }
 
+            bool needResampling = (mFrame->sample_rate != mTargetSampleRate ||
+                                   mFrame->ch_layout.nb_channels != mTargetChannels ||
+                                   mFrame->format != mTargetSampleFormat ||
+                                   // We only support sending audio data to Android in native order.
+                                   mFrame->ch_layout.order != AV_CHANNEL_ORDER_NATIVE);
+
             std::shared_ptr<C2LinearBlock> block;
-            int len = av_samples_get_buffer_size(NULL, mTargetChannels, mFrame->nb_samples, mTargetSampleFormat, 0);
+            int maxOutSamples = mFrame->nb_samples;
+            if (needResampling) {
+                err = ensureSwrContext();
+                if (err != C2_OK) {
+                    work->result = err;
+                    return;
+                }
+                maxOutSamples = swr_get_out_samples(mSwrCtx, mFrame->nb_samples);
+                if (maxOutSamples <= 0) {
+                    ALOGE("process: invalid swr_get_out_samples = %d", maxOutSamples);
+                    work->result = C2_CORRUPTED;
+                    return;
+                }
+            }
+
+            int len = av_samples_get_buffer_size(NULL, mTargetChannels, maxOutSamples, mTargetSampleFormat, 1);
+            if (len <= 0) {
+                ALOGE("process: invalid output buffer size = %d", len);
+                work->result = C2_CORRUPTED;
+                return;
+            }
 
             err = pool->fetchLinearBlock(len, { C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE }, &block);
             if (err != C2_OK) {
                 ALOGE("process: failed to fetch linear block for #=%d err = %d",
-                      mFrame->nb_samples, err);
+                      maxOutSamples, err);
                 work->result = C2_CORRUPTED;
                 return;
             }
@@ -634,10 +731,21 @@ void C2FFMPEGAudioDecodeComponent::process(
                 return;
             }
 
+            int outBytes = len;
             if (needResampling) {
-                err = getOutputBuffer(&wView);
+                int convertedSamples = 0;
+                err = getOutputBuffer(&wView, maxOutSamples, &convertedSamples);
                 if (err != C2_OK) {
                     work->result = err;
+                    return;
+                }
+                if (convertedSamples == 0) {
+                    continue;
+                }
+                outBytes = av_samples_get_buffer_size(NULL, mTargetChannels, convertedSamples, mTargetSampleFormat, 1);
+                if (outBytes <= 0 || outBytes > len) {
+                    ALOGE("process: invalid converted buffer size = %d (cap=%d)", outBytes, len);
+                    work->result = C2_CORRUPTED;
                     return;
                 }
             }
@@ -645,20 +753,29 @@ void C2FFMPEGAudioDecodeComponent::process(
 #if DEBUG_FRAMES
                 ALOGD("process: no audio conversion needed");
 #endif
-                memcpy(wView.data(), mFrame->data[0], mFrame->linesize[0]);
+                if (!mFrame->data[0]) {
+                    ALOGE("process: missing audio frame data");
+                    work->result = C2_CORRUPTED;
+                    return;
+                }
+                memcpy(wView.data(), mFrame->data[0], len);
             }
 
-            std::shared_ptr<C2Buffer> buffer = createLinearBuffer(std::move(block), 0, len);
+            std::shared_ptr<C2Buffer> buffer = createLinearBuffer(std::move(block), 0, outBytes);
 
-            if (mCtx->codec->capabilities & AV_CODEC_CAP_SUBFRAMES) {
-                auto fillWork = [buffer, &work, this](const std::unique_ptr<C2Work>& clone) {
+            // Preserve strict frame order: if work already holds an earlier output
+            // buffer (e.g. subframes, aggregated packets, or EOS drain), emit the
+            // earlier buffer via cloneAndSend before storing the latest one on work.
+            if (!work->worklets.front()->output.buffers.empty()) {
+                auto prevBuffer = std::move(work->worklets.front()->output.buffers.front());
+                work->worklets.front()->output.buffers.clear();
+                c2_cntr64_t prevTs = work->worklets.front()->output.ordinal.timestamp;
+                auto fillWork = [prevBuffer, prevTs, &work](const std::unique_ptr<C2Work>& clone) {
                     clone->worklets.front()->output.configUpdate = std::move(work->worklets.front()->output.configUpdate);
                     clone->worklets.front()->output.buffers.clear();
-                    clone->worklets.front()->output.buffers.push_back(buffer);
+                    clone->worklets.front()->output.buffers.push_back(prevBuffer);
                     clone->worklets.front()->output.ordinal = clone->input.ordinal;
-                    if (mFrame->best_effort_timestamp != AV_NOPTS_VALUE) {
-                        work->worklets.front()->output.ordinal.timestamp = mFrame->best_effort_timestamp;
-                    }
+                    clone->worklets.front()->output.ordinal.timestamp = prevTs;
                     clone->worklets.front()->output.flags = C2FrameData::FLAG_INCOMPLETE;
                     clone->workletsProcessed = 1u;
                     clone->result = C2_OK;
@@ -666,16 +783,14 @@ void C2FFMPEGAudioDecodeComponent::process(
 
 #if DEBUG_FRAMES
                 ALOGD("process: send subframe buffer ts=%" PRIu64 " idx=%" PRIu64,
-                      work->input.ordinal.timestamp.peeku(), work->input.ordinal.frameIndex.peeku());
+                      prevTs.peeku(), work->input.ordinal.frameIndex.peeku());
 #endif
                 cloneAndSend(work->input.ordinal.frameIndex.peeku(), work, fillWork);
             }
-            else {
-                work->worklets.front()->output.buffers.push_back(buffer);
-                if (mFrame->best_effort_timestamp != AV_NOPTS_VALUE) {
-                    work->worklets.front()->output.ordinal.timestamp = mFrame->best_effort_timestamp;
-                }
-                break;
+
+            work->worklets.front()->output.buffers.push_back(buffer);
+            if (mFrame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                work->worklets.front()->output.ordinal.timestamp = mFrame->best_effort_timestamp;
             }
         }
     }
@@ -713,19 +828,17 @@ c2_status_t C2FFMPEGAudioDecodeComponent::drain(
     bool hasFrame = false;
     c2_status_t err = C2_OK;
 
+    err = sendInputBuffer(NULL, 0);
     while (err == C2_OK) {
         hasFrame = false;
-        err = sendInputBuffer(NULL, 0);
-        if (err == C2_OK) {
-            err = receiveFrame(&hasFrame);
-            if (hasFrame) {
-                ALOGW("drain: skip frame pts=%" PRId64 " dts=%" PRId64 " ts=%" PRId64 " - sr=%d, ch=%d, fmt=%s, #=%d",
-                      mFrame->pts, mFrame->pkt_dts, mFrame->best_effort_timestamp,
-                      mFrame->sample_rate, mFrame->ch_layout.nb_channels, av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
-                      mFrame->nb_samples);
-            } else {
-                err = C2_NOT_FOUND;
-            }
+        err = receiveFrame(&hasFrame);
+        if (hasFrame) {
+            ALOGW("drain: skip frame pts=%" PRId64 " dts=%" PRId64 " ts=%" PRId64 " - sr=%d, ch=%d, fmt=%s, #=%d",
+                  mFrame->pts, mFrame->pkt_dts, mFrame->best_effort_timestamp,
+                  mFrame->sample_rate, mFrame->ch_layout.nb_channels, av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
+                  mFrame->nb_samples);
+        } else {
+            err = C2_NOT_FOUND;
         }
     }
 
