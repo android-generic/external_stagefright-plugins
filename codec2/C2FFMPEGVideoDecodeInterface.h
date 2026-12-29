@@ -39,6 +39,7 @@ public:
         getPixelFormatInfo() const { return mPixelFormat; }
     uint32_t getPixelFormat() const { return mPixelFormat->value; }
     uint32_t getOutputDelay() const { return mActualOutputDelay->value; }
+    bool getLowLatencyMode() const { return mLowLatency->value != C2_FALSE; }
 
 private:
     static C2R SizeSetter(
@@ -59,6 +60,7 @@ private:
     std::shared_ptr<C2StreamPixelFormatInfo::output> mPixelFormat;
     std::shared_ptr<C2StreamRawCodecDataInfo::input> mRawCodecData;
     std::shared_ptr<C2StreamUsageTuning::output> mConsumerUsage;
+    std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
     std::unique_ptr<C2FFMPEGVideoUtils> mUtils;
 };
 
