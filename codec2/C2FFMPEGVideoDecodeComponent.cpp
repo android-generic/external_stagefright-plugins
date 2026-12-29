@@ -21,6 +21,7 @@
 #include <android/hardware/graphics/common/1.2/types.h>
 #include <log/log.h>
 #include <algorithm>
+#include <vector>
 
 #include <SimpleC2Interface.h>
 #include "C2FFMPEGVideoDecodeComponent.h"
@@ -33,7 +34,7 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 #include <cros_gralloc/cros_gralloc_handle.h>
-#ifdef CONFIG_VAAPI
+#if CONFIG_VAAPI
 #include <C2AllocatorGralloc.h>
 extern "C" {
 #include <libavutil/hwcontext_internal.h>
@@ -95,9 +96,19 @@ C2FFMPEGVideoDecodeComponent::C2FFMPEGVideoDecodeComponent(
       mCodecAlreadyOpened(false),
       mExtradataReady(false),
       mEOSSignalled(false),
-      mUtils(std::make_unique<C2FFMPEGVideoUtils>()) {
+      mUseDrmPrime(false),
+      mFilterInitialized(false),
+      mDeinterlaceMode(DEINTERLACE_MODE_NONE),
+      mDeinterlaceIndicator(0),
+      mUtils(std::make_unique<C2FFMPEGVideoUtils>())
+#if CONFIG_VAAPI
+      , mSurfaceWidth(-1),
+      mSurfaceHeight(-1)
+#endif
+{
     ALOGD("C2FFMPEGVideoDecodeComponent: mediaType = %s", componentInfo->mediaType);
-#ifdef CONFIG_VAAPI
+#if CONFIG_VAAPI
+    mVaDisplay = NULL;
     mVppConfigId = VA_INVALID_ID;
     mVppContextId = VA_INVALID_ID;
     mVppWidth = 0;
@@ -190,7 +201,12 @@ c2_status_t C2FFMPEGVideoDecodeComponent::openDecoder() {
         mCtx->flags2 |= AV_CODEC_FLAG2_FAST;
     }
 
-    if (mCtx->codec_id != AV_CODEC_ID_AV1 || C2FFMPEGVideoDecodeComponent::mAV1CanUseHwaccel) {
+    if (mIntf->getLowLatencyMode()) {
+        mCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        mCtx->thread_type = FF_THREAD_SLICE;
+    }
+
+    if (mCtx->codec_id != AV_CODEC_ID_AV1 || C2FFMPEGVideoDecodeComponent::mAV1CanUseHwaccel.load()) {
         ffmpeg_hwaccel_init(mCtx);
     }
 
@@ -231,28 +247,31 @@ void C2FFMPEGVideoDecodeComponent::deInitDecoder() {
         avfilter_graph_free(&mFilterGraph);
         mFilterSrcCtx = mFilterSinkCtx = NULL;
     }
-    if (mCtx) {
-        if (avcodec_is_open(mCtx)) {
-            avcodec_flush_buffers(mCtx);
-        }
-#if CONFIG_VAAPI
-        if (mCtx->hw_frames_ctx
-                && mCtx->pix_fmt == AV_PIX_FMT_VAAPI
-                && mUseDrmPrime) {
-            if (mUtils->getPixelFormatType() != PixelFormatType::YUV_420) {
-                destroyVppContext();
-            }
-
-            deInitDecoderVAAPI();
-        }
-#endif
-        ffmpeg_hwaccel_deinit(mCtx);
-        avcodec_free_context(&mCtx);
-        mCodecAlreadyOpened = false;
-    }
     if (mFrame) {
         av_frame_free(&mFrame);
         mFrame = NULL;
+    }
+    if (mCtx) {
+#if CONFIG_VAAPI
+        // Keep the VA-API device alive until after avcodec_free_context()
+        // releases all DPB frames and destroys the decode context, so we can
+        // safely destroy our VPP context and VA surfaces before vaTerminate().
+        AVBufferRef* hwDeviceRef = mCtx->hw_device_ctx ? av_buffer_ref(mCtx->hw_device_ctx) : NULL;
+#endif
+        if (avcodec_is_open(mCtx)) {
+            avcodec_flush_buffers(mCtx);
+        }
+        ffmpeg_hwaccel_deinit(mCtx);
+        avcodec_free_context(&mCtx);
+        mCodecAlreadyOpened = false;
+#if CONFIG_VAAPI
+        if (mVaDisplay) {
+            destroyVppContext();
+            deInitDecoderVAAPI();
+            mVaDisplay = NULL;
+        }
+        av_buffer_unref(&hwDeviceRef);
+#endif
     }
     if (mPacket) {
         av_packet_free(&mPacket);
@@ -280,13 +299,18 @@ c2_status_t C2FFMPEGVideoDecodeComponent::processCodecConfig(C2ReadView* inBuffe
 #if DEBUG_EXTRADATA
     ALOGD("processCodecConfig: add = %u, current = %d", add_extradata_size, orig_extradata_size);
 #endif
+    if (add_extradata_size <= 0) {
+        return C2_OK;
+    }
     if (! mExtradataReady) {
-        mCtx->extradata_size += add_extradata_size;
-        mCtx->extradata = (uint8_t *) realloc(mCtx->extradata, mCtx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
-        if (! mCtx->extradata) {
+        int new_extradata_size = orig_extradata_size + add_extradata_size;
+        uint8_t* new_extradata = (uint8_t *) av_realloc(mCtx->extradata, new_extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (! new_extradata) {
             ALOGE("processCodecConfig: ffmpeg video decoder failed to alloc extradata memory.");
             return C2_NO_MEMORY;
         }
+        mCtx->extradata = new_extradata;
+        mCtx->extradata_size = new_extradata_size;
         memcpy(mCtx->extradata + orig_extradata_size, inBuffer->data(), add_extradata_size);
         memset(mCtx->extradata + mCtx->extradata_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     }
@@ -300,7 +324,7 @@ c2_status_t C2FFMPEGVideoDecodeComponent::processCodecConfig(C2ReadView* inBuffe
 c2_status_t C2FFMPEGVideoDecodeComponent::sendInputBuffer(
         C2ReadView *inBuffer, int64_t timestamp) {
 #if DEBUG_FRAMES
-    ALOGD("sendInputBuffer: size=%d, ts=%" PRId64, inBuffer->capacity(), timestamp);
+    ALOGD("sendInputBuffer: size=%d, ts=%" PRId64, inBuffer ? inBuffer->capacity() : 0, timestamp);
 #endif
     if (!mPacket) {
         mPacket = av_packet_alloc();
@@ -319,18 +343,45 @@ c2_status_t C2FFMPEGVideoDecodeComponent::sendInputBuffer(
     av_packet_unref(mPacket);
 
     if (err < 0) {
-        ALOGE("sendInputBuffer: failed to send data (%d) to decoder: %s (%08x)",
-              inBuffer->capacity(), av_err2str(err), err);
+        if (err == AVERROR_EOF && !inBuffer) {
+            return C2_OK;
+        }
+        ALOGE("sendInputBuffer: failed to send data (%u) to decoder: %s (%08x)",
+              inBuffer ? inBuffer->capacity() : 0u, av_err2str(err), err);
         if (err == AVERROR(EAGAIN)) {
             // Frames must be read first, notify main decoding loop.
             ALOGD("sendInputBuffer: returning C2_BAD_STATE");
             return C2_BAD_STATE;
         } else if (err == AVERROR(ENOSYS) && mCtx->codec_id == AV_CODEC_ID_AV1 && mCtx->hw_device_ctx) {
             // AV1 HW decoding not supported, re-initialize decoder without VA-API
-            ALOGW("sendInputBuffer: AV1 hardware decoding not supported, re-initializing now");
-            C2FFMPEGVideoDecodeComponent::mAV1CanUseHwaccel = false;
+            // and retry the current packet seamlessly.
+            ALOGW("sendInputBuffer: AV1 hardware decoding not supported, falling back to software");
+            C2FFMPEGVideoDecodeComponent::mAV1CanUseHwaccel.store(false);
+
+            std::vector<uint8_t> savedExtradata;
+            if (mCtx->extradata && mCtx->extradata_size > 0) {
+                savedExtradata.assign(mCtx->extradata, mCtx->extradata + mCtx->extradata_size);
+            }
+
             onReset();
-            return C2_OMITTED;
+            if (!mCtx) {
+                return C2_NO_INIT;
+            }
+            if (!savedExtradata.empty()) {
+                mCtx->extradata = (uint8_t*)av_mallocz(savedExtradata.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+                if (!mCtx->extradata) {
+                    return C2_NO_MEMORY;
+                }
+                memcpy(mCtx->extradata, savedExtradata.data(), savedExtradata.size());
+                mCtx->extradata_size = static_cast<int>(savedExtradata.size());
+            }
+
+            c2_status_t openErr = openDecoder();
+            if (openErr != C2_OK) {
+                return openErr;
+            }
+
+            return sendInputBuffer(inBuffer, timestamp);
         }
         // Otherwise don't send error to client.
     }
@@ -367,10 +418,12 @@ c2_status_t C2FFMPEGVideoDecodeComponent::deinterlaceFrame(bool* hasPicture) {
 
         // If time_base is not known, assume MPEG-like codec.
         // A valid time_base is required to setup the filter.
-        if (mCtx->time_base.num == 0) {
+        if (mCtx->time_base.num <= 0 || mCtx->time_base.den <= 0) {
             mCtx->time_base.num = 1;
             mCtx->time_base.den = 90000;
         }
+        int sar_num = mCtx->sample_aspect_ratio.den > 0 ? mCtx->sample_aspect_ratio.num : 0;
+        int sar_den = mCtx->sample_aspect_ratio.den > 0 ? mCtx->sample_aspect_ratio.den : 1;
 
         // Allocate temporary I/O data structures.
         inputs = avfilter_inout_alloc();
@@ -405,7 +458,7 @@ c2_status_t C2FFMPEGVideoDecodeComponent::deinterlaceFrame(bool* hasPicture) {
                  "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
                  mFrame->width, mFrame->height, mFrame->format,
                  mCtx->time_base.num, mCtx->time_base.den,
-                 mCtx->sample_aspect_ratio.num, mCtx->sample_aspect_ratio.den);
+                 sar_num, sar_den);
         ALOGI("deinterlaceFrame: filter source = %s", args.c_str());
         err = avfilter_graph_create_filter(&mFilterSrcCtx, buffersrc, "in",
                                            args.c_str(), NULL, mFilterGraph);
@@ -414,12 +467,15 @@ c2_status_t C2FFMPEGVideoDecodeComponent::deinterlaceFrame(bool* hasPicture) {
                   av_err2str(err), err);
             goto filterend;
         } else {
-            AVBufferSrcParameters params = {
-                .format = AV_PIX_FMT_NONE, // Don't change pixel format set above
-                .hw_frames_ctx = mCtx->hw_frames_ctx
-            };
-
-            err = av_buffersrc_parameters_set(mFilterSrcCtx, &params);
+            AVBufferSrcParameters* params = av_buffersrc_parameters_alloc();
+            if (!params) {
+                ALOGE("deinterlaceFrame: oom for buffersrc parameters");
+                err = AVERROR(ENOMEM);
+                goto filterend;
+            }
+            params->hw_frames_ctx = mCtx->hw_frames_ctx;
+            err = av_buffersrc_parameters_set(mFilterSrcCtx, params);
+            av_free(params);
             if (err < 0) {
                 ALOGE("deinterlaceFrame: failed to generate filter (source params): %s (%08x)",
                       av_err2str(err), err);
@@ -490,6 +546,11 @@ c2_status_t C2FFMPEGVideoDecodeComponent::deinterlaceFrame(bool* hasPicture) {
 filterend:
         avfilter_inout_free(&inputs);
         avfilter_inout_free(&outputs);
+        if (!mFilterInitialized && mFilterGraph) {
+            av_freep(&mFilterGraph->opaque);
+            avfilter_graph_free(&mFilterGraph);
+            mFilterSrcCtx = mFilterSinkCtx = NULL;
+        }
     }
 
     // Process/Filter frame.
@@ -522,23 +583,30 @@ filterend:
     return C2_OK;
 }
 
-#ifdef CONFIG_VAAPI
+#if CONFIG_VAAPI
 int C2FFMPEGVideoDecodeComponent::vaapi_vpp_convert(AVFrame *src, AVFrame *dst) {
     if (src->format != AV_PIX_FMT_VAAPI || dst->format != AV_PIX_FMT_VAAPI)
         return AVERROR(EINVAL);
 
-    AVHWFramesContext *hwfc = (AVHWFramesContext *)mCtx->hw_frames_ctx->data;
-    AVVAAPIDeviceContext *hwctx = (AVVAAPIDeviceContext *)hwfc->device_ctx->hwctx;
-    VADisplay display = hwctx->display;
+    if (!mVaDisplay) {
+        return AVERROR(EINVAL);
+    }
+    VADisplay display = mVaDisplay;
     VAStatus vas;
 
-    if (mVppWidth != dst->width || mVppHeight != dst->height || mVppContextId == VA_INVALID_ID) {
-        ALOGD("VPP: Init/Re-init context. Old: %dx%d, New: %dx%d", 
-              mVppWidth, mVppHeight, dst->width, dst->height);
-        
+    int targetWidth = std::min(src->width, dst->width);
+    int targetHeight = std::min(src->height, dst->height);
+    if (targetWidth <= 0 || targetHeight <= 0) {
+        return AVERROR(EINVAL);
+    }
+
+    if (mVppWidth != targetWidth || mVppHeight != targetHeight || mVppContextId == VA_INVALID_ID) {
+        ALOGD("VPP: Init/Re-init context. Old: %dx%d, New: %dx%d",
+              mVppWidth, mVppHeight, targetWidth, targetHeight);
+
         // Destroy old context if it exists (handles resolution switches)
         destroyVppContext();
-        
+
         // 1. Create Config
         vas = vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &mVppConfigId);
         if (vas != VA_STATUS_SUCCESS) {
@@ -546,26 +614,26 @@ int C2FFMPEGVideoDecodeComponent::vaapi_vpp_convert(AVFrame *src, AVFrame *dst) 
             return AVERROR_EXTERNAL;
         }
 
-        // 2. Create Context (Targeting the DESTINATION resolution)
-        vas = vaCreateContext(display, mVppConfigId, dst->width, dst->height, 
+        // 2. Create Context (Targeting the DESTINATION display resolution)
+        vas = vaCreateContext(display, mVppConfigId, targetWidth, targetHeight,
                               VA_PROGRESSIVE, NULL, 0, &mVppContextId);
         if (vas != VA_STATUS_SUCCESS) {
             ALOGE("VPP: vaCreateContext failed: %x", vas);
             destroyVppContext();
             return AVERROR_EXTERNAL;
         }
-        
+
         // Update cached state
-        mVppWidth = dst->width;
-        mVppHeight = dst->height;
+        mVppWidth = targetWidth;
+        mVppHeight = targetHeight;
     }
 
     // 3. Prepare Surfaces
     VASurfaceID src_surface = (VASurfaceID)(uintptr_t)src->data[3];
     VASurfaceID dst_surface = (VASurfaceID)(uintptr_t)dst->data[3];
 
-    VARectangle src_rect = {0, 0, (uint16_t)src->width, (uint16_t)src->height};
-    VARectangle dst_rect = {0, 0, (uint16_t)dst->width, (uint16_t)dst->height};
+    VARectangle src_rect = {0, 0, (uint16_t)targetWidth, (uint16_t)targetHeight};
+    VARectangle dst_rect = {0, 0, (uint16_t)targetWidth, (uint16_t)targetHeight};
 
     // 4. Setup Pipeline Parameters
     VAProcPipelineParameterBuffer params = {};
@@ -574,14 +642,30 @@ int C2FFMPEGVideoDecodeComponent::vaapi_vpp_convert(AVFrame *src, AVFrame *dst) 
     params.output_region = &dst_rect;
     params.output_background_color = 0xFF000000;
     params.filter_flags = VA_FILTER_SCALING_DEFAULT;
-    // You can set this to VAProcColorStandardNone if colors look wrong
-    params.surface_color_standard = VAProcColorStandardBT709; 
+    switch (src->colorspace) {
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+            params.surface_color_standard = VAProcColorStandardBT601;
+            break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            params.surface_color_standard = VAProcColorStandardBT2020;
+            break;
+        case AVCOL_SPC_BT709:
+            params.surface_color_standard = VAProcColorStandardBT709;
+            break;
+        default:
+            params.surface_color_standard =
+                (targetWidth <= 720 && targetHeight <= 576) ?
+                VAProcColorStandardBT601 : VAProcColorStandardBT709;
+            break;
+    }
     params.output_color_standard = VAProcColorStandardNone;
 
     VABufferID pipeline_buf = VA_INVALID_ID;
-    vas = vaCreateBuffer(display, mVppContextId, VAProcPipelineParameterBufferType, 
+    vas = vaCreateBuffer(display, mVppContextId, VAProcPipelineParameterBufferType,
                          sizeof(params), 1, &params, &pipeline_buf);
-    
+
     if (vas != VA_STATUS_SUCCESS) {
         ALOGE("VPP: vaCreateBuffer failed: %x", vas);
         return AVERROR_EXTERNAL;
@@ -590,8 +674,13 @@ int C2FFMPEGVideoDecodeComponent::vaapi_vpp_convert(AVFrame *src, AVFrame *dst) 
     // 5. Execute Blit
     vas = vaBeginPicture(display, mVppContextId, dst_surface);
     if (vas == VA_STATUS_SUCCESS) {
-        vaRenderPicture(display, mVppContextId, &pipeline_buf, 1);
-        vas = vaEndPicture(display, mVppContextId);
+        VAStatus renderStatus = vaRenderPicture(display, mVppContextId, &pipeline_buf, 1);
+        VAStatus endStatus = vaEndPicture(display, mVppContextId);
+        if (renderStatus != VA_STATUS_SUCCESS) {
+            vas = renderStatus;
+        } else {
+            vas = endStatus;
+        }
     }
 
     // 6. Cleanup Per-Frame Resources
@@ -606,18 +695,14 @@ int C2FFMPEGVideoDecodeComponent::vaapi_vpp_convert(AVFrame *src, AVFrame *dst) 
 }
 
 void C2FFMPEGVideoDecodeComponent::destroyVppContext() {
-    if (!mCtx || !mCtx->hw_frames_ctx) return;
-
-    AVHWFramesContext *hwfc = (AVHWFramesContext *)mCtx->hw_frames_ctx->data;
-    AVVAAPIDeviceContext *hwctx = (AVVAAPIDeviceContext *)hwfc->device_ctx->hwctx;
-    VADisplay display = hwctx->display;
+    if (!mVaDisplay) return;
 
     if (mVppContextId != VA_INVALID_ID) {
-        vaDestroyContext(display, mVppContextId);
+        vaDestroyContext(mVaDisplay, mVppContextId);
         mVppContextId = VA_INVALID_ID;
     }
     if (mVppConfigId != VA_INVALID_ID) {
-        vaDestroyConfig(display, mVppConfigId);
+        vaDestroyConfig(mVaDisplay, mVppConfigId);
         mVppConfigId = VA_INVALID_ID;
     }
     mVppWidth = 0;
@@ -637,41 +722,50 @@ c2_status_t C2FFMPEGVideoDecodeComponent::receiveFrame(bool* hasPicture) {
             && mUseDrmPrime
             && isRGB) {
         AVFrame* tempFrame = av_frame_alloc();
+        if (!tempFrame) {
+            ALOGE("receiveFrame: oom for temp frame");
+            return C2_NO_MEMORY;
+        }
         int err = avcodec_receive_frame(mCtx, tempFrame);
             if (err == 0) {
                 bool isHW = (tempFrame->format == AV_PIX_FMT_VAAPI);
                 if (isHW) {
                     // --- TRUE HARDWARE VPP PATH ---
-                    
+
                     // Prepare the Output RGB Frame (mFrame)
                     // We reuse mFrame to hold the RGB Gralloc buffer
-                    av_frame_unref(mFrame); 
-                    
+                    av_frame_unref(mFrame);
+
                     // Manually allocate the RGB Buffer using our Gralloc Logic
-                    // We pass the decoder's hw_frames_ctx just to satisfy the API, 
-                    // but our getBufferVAAPI implementation ignores the format check 
+                    // We pass the decoder's hw_frames_ctx just to satisfy the API,
+                    // but our getBufferVAAPI implementation ignores the format check
                     // and uses mUtils (RGB) anyway.
                     AVHWFramesContext* frames_ctx = (AVHWFramesContext*)mCtx->hw_frames_ctx->data;
                     int ret = getBufferVAAPI(frames_ctx, mFrame, true);
 
                     if (ret >= 0) {
-                        // Manually attach the hardware frames context. 
+                        // Manually attach the hardware frames context.
                         // This is required for getOutputBufferVAAPI to work later.
                         mFrame->hw_frames_ctx = av_buffer_ref(mCtx->hw_frames_ctx);
-
-                        // Perform GPU VPP Blit (YUV Surface -> RGB Surface)
-                        // This calls the custom VA-API function we just wrote
-                        ret = vaapi_vpp_convert(tempFrame, mFrame);
-
-                        if (ret < 0) {
-                            ALOGE("VPP: GPU Blit failed: %d", ret);
-                            // If VPP fails, we can't really fallback easily without downloading.
-                            // For now, just mark no picture.
+                        if (!mFrame->hw_frames_ctx) {
+                            ALOGE("VPP: Failed to ref hw_frames_ctx");
+                            av_frame_unref(mFrame);
                             *hasPicture = false;
                         } else {
-                            // Success: Copy timestamps/metadata
-                            av_frame_copy_props(mFrame, tempFrame);
-                            *hasPicture = true;
+                            // Perform GPU VPP Blit (YUV Surface -> RGB Surface)
+                            ret = vaapi_vpp_convert(tempFrame, mFrame);
+
+                            if (ret < 0) {
+                                ALOGE("VPP: GPU Blit failed: %d", ret);
+                                av_frame_unref(mFrame);
+                                *hasPicture = false;
+                            } else {
+                                // Success: Copy timestamps/metadata and preserve display size
+                                av_frame_copy_props(mFrame, tempFrame);
+                                mFrame->width = tempFrame->width;
+                                mFrame->height = tempFrame->height;
+                                *hasPicture = true;
+                            }
                         }
                     } else {
                         ALOGE("VPP: Failed to allocate RGB Gralloc buffer");
@@ -681,7 +775,8 @@ c2_status_t C2FFMPEGVideoDecodeComponent::receiveFrame(bool* hasPicture) {
                     // Clean up the internal YUV frame, we don't need it anymore
                     av_frame_free(&tempFrame);
                 } else {
-                    // Move tempFrame to mFrame efficiently
+                    // Release previous mFrame before moving tempFrame into it
+                    av_frame_unref(mFrame);
                     av_frame_move_ref(mFrame, tempFrame);
                     av_frame_free(&tempFrame);
 
@@ -832,7 +927,8 @@ c2_status_t C2FFMPEGVideoDecodeComponent::downloadFrame(bool forceSw) {
 #if CONFIG_VAAPI
     if (!forceSw
             && mFrame->format == AV_PIX_FMT_VAAPI
-            && mUseDrmPrime) {
+            && mUseDrmPrime
+            && mHeldSurfaces.find((uintptr_t)mFrame->data[3]) != mHeldSurfaces.end()) {
         return C2_OK;
     }
 #endif
@@ -873,8 +969,8 @@ std::shared_ptr<C2Buffer> C2FFMPEGVideoDecodeComponent::getOutputBuffer(const st
         return NULL;
     }
 
-    uint8_t* data[4];
-    int linesize[4];
+    uint8_t* data[4] = {};
+    int linesize[4] = {};
     C2PlanarLayout layout = wView.layout();
     struct SwsContext* currentImgConvertCtx = mImgConvertCtx;
 
@@ -923,6 +1019,7 @@ c2_status_t C2FFMPEGVideoDecodeComponent::reconfigureOutputDelay(std::vector<std
     switch (mCtx->codec_id) {
         case AV_CODEC_ID_HEVC:
         case AV_CODEC_ID_H264:
+        case AV_CODEC_ID_AV1:
             // Increase output delay step-wise.
             if (outputDelay >= 18u) {
                 newOutputDelay = 34u;
@@ -1050,12 +1147,22 @@ void C2FFMPEGVideoDecodeComponent::onRelease() {
 
 c2_status_t C2FFMPEGVideoDecodeComponent::onFlush_sm() {
     ALOGD("onFlush_sm");
+    if (mFilterGraph) {
+        av_freep(&mFilterGraph->opaque);
+        avfilter_graph_free(&mFilterGraph);
+        mFilterSrcCtx = mFilterSinkCtx = NULL;
+        mFilterInitialized = false;
+    }
+    if (mFrame) {
+        av_frame_unref(mFrame);
+    }
     if (mCtx && avcodec_is_open(mCtx)) {
         // Make sure that the next buffer output does not still
         // depend on fragments from the last one decoded.
         avcodec_flush_buffers(mCtx);
-        mEOSSignalled = false;
     }
+    mPendingWorkQueue.clear();
+    mEOSSignalled = false;
     return C2_OK;
 }
 
@@ -1083,7 +1190,7 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
         std::vector<std::unique_ptr<C2SettingResult>> failures;
 
         err = mIntf->config({ &size }, C2_MAY_BLOCK, &failures);
-        if (err == OK) {
+        if (err == C2_OK) {
             configUpdate.push_back(C2Param::Copy(size));
             mCtx->width = mFrame->width;
             mCtx->height = mFrame->height;
@@ -1230,19 +1337,30 @@ void C2FFMPEGVideoDecodeComponent::process(
         }
 
         bool inputConsumed = false;
+        bool drainSent = !eos || inSize == 0;
         bool outputAvailable = true;
         bool hasPicture = false;
 #if DEBUG_FRAMES
         int outputFrameCount = 0;
 #endif
 
-        while (!inputConsumed || outputAvailable) {
+        while (!inputConsumed || !drainSent || outputAvailable) {
             if (!inputConsumed) {
-                err = sendInputBuffer(&rView, work->input.ordinal.frameIndex.peekll());
+                err = sendInputBuffer(inSize ? &rView : NULL, work->input.ordinal.frameIndex.peekll());
                 if (err == C2_OK) {
                     inputConsumed = true;
                     outputAvailable = true;
                     work->input.buffers.clear();
+                } else if (err != C2_BAD_STATE) {
+                    work->workletsProcessed = 1u;
+                    work->result = err;
+                    return;
+                }
+            } else if (!drainSent && !outputAvailable) {
+                err = sendInputBuffer(NULL, 0);
+                if (err == C2_OK) {
+                    drainSent = true;
+                    outputAvailable = true;
                 } else if (err != C2_BAD_STATE) {
                     work->workletsProcessed = 1u;
                     work->result = err;
@@ -1290,6 +1408,10 @@ void C2FFMPEGVideoDecodeComponent::process(
 #endif
 
     if (eos) {
+        while (!mPendingWorkQueue.empty()) {
+            finish(mPendingWorkQueue.front().first, fillEmptyWork);
+            mPendingWorkQueue.pop_front();
+        }
         mEOSSignalled = true;
         work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
         work->workletsProcessed = 1u;
@@ -1382,33 +1504,36 @@ void C2FFMPEGVideoDecodeComponent::SurfaceDescriptor::set(const std::shared_ptr<
 
 int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFrame* frame, bool forceAllocator) {
     if (!mBlockPool) {
-        ALOGE("getBufferVAAPIi[%p]: block pool does not exist.", hwfc);
+        ALOGE("getBufferVAAPI[%p]: block pool does not exist.", hwfc);
         return AVERROR(ENOSYS);
     }
 
-    // If we are in RGB mode, but the decoder asks for YUV, 
-    // we MUST return ENOSYS to let FFmpeg use its internal YUV pool for decoding.
-    if (!forceAllocator) { 
+    // If we are in RGB mode or the decoder asks for a non-8-bit YUV format (e.g. P010),
+    // return ENOSYS to let FFmpeg use its internal VA-API pool for decoding.
+    if (!forceAllocator) {
         if (mUtils->getPixelFormatType() != PixelFormatType::YUV_420) {
-            if (hwfc->sw_format == AV_PIX_FMT_NV12 || 
-                hwfc->sw_format == AV_PIX_FMT_YUV420P ||
-                hwfc->sw_format == AV_PIX_FMT_P010) {
-                
-                ALOGV("getBufferVAAPI: Rejecting YUV request in RGB mode.");
-                return AVERROR(ENOSYS);
-            }
+            ALOGV("getBufferVAAPI: Rejecting decoder pool request in RGB mode.");
+            return AVERROR(ENOSYS);
+        }
+        if (hwfc->sw_format != AV_PIX_FMT_NV12 &&
+            hwfc->sw_format != AV_PIX_FMT_YUV420P) {
+            ALOGV("getBufferVAAPI: Rejecting unsupported sw_format %s for DRM Prime YUV_420.",
+                  av_get_pix_fmt_name(hwfc->sw_format));
+            return AVERROR(ENOSYS);
         }
     }
 
     AVVAAPIDeviceContext* hwctx = (AVVAAPIDeviceContext*)hwfc->device_ctx->hwctx;
 
-    if (mCtx->coded_width != mSurfaceWidth || mCtx->coded_height != mSurfaceHeight) {
+    int targetWidth = mCtx->coded_width > 0 ? mCtx->coded_width : hwfc->width;
+    int targetHeight = mCtx->coded_height > 0 ? mCtx->coded_height : hwfc->height;
+    if (targetWidth != mSurfaceWidth || targetHeight != mSurfaceHeight) {
         ALOGD("getBufferVAAPI[%p]: set surface dimension to %d x %d, surfaces = %zd, held = %zd, pending = %zd, available = %zd",
-              hwfc, mCtx->coded_width, mCtx->coded_height, mSurfaces.size(), mHeldSurfaces.size(), mPendingSurfaces.size(), mAvailableSurfaces.size());
+              hwfc, targetWidth, targetHeight, mSurfaces.size(), mHeldSurfaces.size(), mPendingSurfaces.size(), mAvailableSurfaces.size());
         mPendingSurfaces.clear();
         mAvailableSurfaces.clear();
-        mSurfaceWidth = mCtx->coded_width;
-        mSurfaceHeight = mCtx->coded_height;
+        mSurfaceWidth = targetWidth;
+        mSurfaceHeight = targetHeight;
     }
 
     c2_status_t err;
@@ -1426,27 +1551,41 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
             }
             desc.set(block);
 
-            auto s_it = mSurfaces.find(desc.getId());
-            if (s_it != mSurfaces.end()) {
-                auto h_it = mHeldSurfaces.find(s_it->second.surfaceId);
-                if (h_it != mHeldSurfaces.end()) {
-                    if (h_it->second) {
-                        // The driver is reusing a surface ID that we thought was still busy.
-                        // Trust the driver/FFmpeg and clear our stale reference.
-                        ALOGW("getBufferVAAPI[%p]: Surface %#x reused by driver, clearing stale block.", 
-                              hwfc, h_it->first);
-                        h_it->second.reset(); 
-                    }
-
-                    if (mPendingSurfaces.find(h_it->first) != mPendingSurfaces.end()) {
-                         // Also clear pending if it exists
-                         mPendingSurfaces.erase(h_it->first);
-                    }
+            if (desc.igbpId != 0) {
+                auto s_it = mSurfaces.find(desc.getId());
+                if (s_it != mSurfaces.end()) {
+                    bool sameBuffer = (s_it->second.igbpId == desc.igbpId &&
+                                       s_it->second.generation == desc.generation &&
+                                       s_it->second.width == desc.width &&
+                                       s_it->second.height == desc.height &&
+                                       s_it->second.stride == desc.stride &&
+                                       s_it->second.format == desc.format);
+                    auto h_it = mHeldSurfaces.find(s_it->second.surfaceId);
+                    if (sameBuffer) {
+                        if (h_it != mHeldSurfaces.end()) {
 #if DEBUG_FRAMES
-                    ALOGD("getBufferVAAPI[%p]: saving pending block for surface %#x.",
-                          hwfc, h_it->first);
+                            ALOGD("getBufferVAAPI[%p]: saving pending block for surface %#x.",
+                                  hwfc, h_it->first);
 #endif
-                    mPendingSurfaces.emplace(h_it->first, std::move(block));
+                            mPendingSurfaces[h_it->first] = std::move(block);
+                        }
+                    } else {
+                        // Surface producer, generation, or buffer geometry changed.
+                        // Detach the stale surface from this slot so a new VA surface
+                        // is created for the new backing buffer.
+                        VASurfaceID oldSurfaceId = s_it->second.surfaceId;
+                        mPendingSurfaces.erase(oldSurfaceId);
+                        if (h_it != mHeldSurfaces.end()) {
+                            mTransientSurfaces.insert(oldSurfaceId);
+                        } else {
+                            VAStatus dvas = vaDestroySurfaces(hwctx->display, &oldSurfaceId, 1);
+                            if (dvas != VA_STATUS_SUCCESS) {
+                                ALOGE("getBufferVAAPI[%p]: failed to destroy replaced surface %#x: %s (%d).",
+                                      hwfc, oldSurfaceId, vaErrorStr(dvas), dvas);
+                            }
+                        }
+                        mSurfaces.erase(s_it);
+                    }
                 }
             }
         } else {
@@ -1463,9 +1602,9 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     VASurfaceID surfaceId;
     VAStatus vas;
 
-    auto s_it = mSurfaces.find(desc.getId());
+    auto s_it = (desc.igbpId != 0) ? mSurfaces.find(desc.getId()) : mSurfaces.end();
     if (s_it != mSurfaces.end()) {
-        if (s_it->second.width != mSurfaceWidth || s_it->second.height != mSurfaceHeight) {
+        if (s_it->second.width != (uint32_t)mSurfaceWidth || s_it->second.height != (uint32_t)mSurfaceHeight) {
 #if DEBUG_FRAMES
             ALOGD("getBufferVAAPI[%p]: destroying incompatible surface %#x (%d x %d) for buffer %d (%d x %d).",
                   hwfc, s_it->second.surfaceId, s_it->second.width, s_it->second.height,
@@ -1482,9 +1621,13 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     }
 
     if (s_it == mSurfaces.end()) {
+        if (!block->handle() || block->handle()->numFds <= 0) {
+            ALOGE("getBufferVAAPI[%p]: graphic block has no DRM prime fd.", hwfc);
+            return AVERROR(EINVAL);
+        }
         int bufferPrimeFd = static_cast<int>(block->handle()->data[0]);
 
-        VADRMPRIMESurfaceDescriptor descriptor;
+        VADRMPRIMESurfaceDescriptor descriptor = {};
         VASurfaceAttrib attributes[2] = {
             {
                 .type = VASurfaceAttribMemoryType,
@@ -1511,12 +1654,17 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
         if (mUtils->isGrallocMinigbm()) {
             cros_gralloc_handle_t crosHandle = reinterpret_cast<cros_gralloc_handle_t>(block->handle());
 
+            uint64_t boSize = crosHandle->total_size;
+            if (boSize > crosHandle->reserved_region_size) {
+                boSize -= crosHandle->reserved_region_size;
+            }
+
             descriptor.objects[0].fd = bufferPrimeFd;
-            descriptor.objects[0].size = crosHandle->total_size;
+            descriptor.objects[0].size = static_cast<uint32_t>(boSize);
             descriptor.objects[0].drm_format_modifier = crosHandle->format_modifier;
 
             descriptor.layers[0].drm_format = crosHandle->format;
-            descriptor.layers[0].num_planes = crosHandle->num_planes;
+            descriptor.layers[0].num_planes = std::min<uint32_t>(crosHandle->num_planes, 4u);
 
             memcpy(descriptor.layers[0].offset, crosHandle->offsets, sizeof(descriptor.layers[0].offset));
             memcpy(descriptor.layers[0].pitch, crosHandle->strides, sizeof(descriptor.layers[0].pitch));
@@ -1534,13 +1682,6 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
 
             bool isYUV = (currentPixelFormat == HAL_PIXEL_FORMAT_YV12);
 
-            // gbm does not support YUV, so always assume linear buffer
-            descriptor.objects[0].drm_format_modifier = 0;
-            descriptor.objects[0].fd = bufferPrimeFd;
-            descriptor.objects[0].size = isYUV ?
-                descriptor.layers[0].offset[1] + desc.stride * ALIGN(desc.height / 2, 32) :
-                desc.stride * desc.height * bpp; // Multiply by bpp
-
             descriptor.layers[0].drm_format = mUtils->getDRMFOURCCFormat();
             descriptor.layers[0].num_planes = isYUV ? 2 : 1;
 
@@ -1552,6 +1693,13 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
             descriptor.layers[0].offset[1] = isYUV ? desc.stride * ALIGN(desc.height, 32) : 0;
             descriptor.layers[0].offset[2] = 0;
             descriptor.layers[0].offset[3] = 0;
+
+            // gbm does not support YUV, so always assume linear buffer
+            descriptor.objects[0].drm_format_modifier = 0;
+            descriptor.objects[0].fd = bufferPrimeFd;
+            descriptor.objects[0].size = isYUV ?
+                descriptor.layers[0].offset[1] + desc.stride * ALIGN(desc.height / 2, 32) :
+                desc.stride * desc.height * bpp;
         }
 
         vas = vaCreateSurfaces(hwctx->display, mUtils->getVAFormat(),
@@ -1569,7 +1717,11 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
 #endif
 
         desc.surfaceId = surfaceId;
-        mSurfaces.emplace(desc.getId(), desc);
+        if (desc.igbpId != 0) {
+            mSurfaces.emplace(desc.getId(), desc);
+        } else {
+            mTransientSurfaces.insert(surfaceId);
+        }
     } else {
         surfaceId = s_it->second.surfaceId;
     }
@@ -1578,6 +1730,9 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
                                      framesReleaseBufferVAAPI, this, 0);
     if (!frame->buf[0]) {
         ALOGE("getBufferVAAPI[%p]: failed to allocate FFMPEG buffer.", hwfc);
+        if (mTransientSurfaces.erase(surfaceId) > 0) {
+            vaDestroySurfaces(hwctx->display, &surfaceId, 1);
+        }
         return AVERROR(ENOMEM);
     }
 
@@ -1586,7 +1741,7 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
     frame->width = hwfc->width;
     frame->height = hwfc->height;
 
-    mHeldSurfaces.emplace(surfaceId, std::move(block));
+    mHeldSurfaces[surfaceId] = std::move(block);
 
 #if DEBUG_FRAMES
     ALOGD("getBufferVAAPI[%p]: using surface %#x (%d x %d) for buffer %d, held = %zd",
@@ -1597,71 +1752,90 @@ int C2FFMPEGVideoDecodeComponent::getBufferVAAPI(AVHWFramesContext* hwfc, AVFram
 }
 
 void C2FFMPEGVideoDecodeComponent::releaseBufferVAAPI(VASurfaceID surfaceId) {
-    if (mHeldSurfaces.size() == 0) return;
-
     auto it = mHeldSurfaces.find(surfaceId);
-
-    if (it == mHeldSurfaces.end()) {
-        ALOGE("releaseBufferVAAPI: surface %#x not found (already released?)", surfaceId);
-        return;
+    if (it != mHeldSurfaces.end()) {
+        mHeldSurfaces.erase(it);
     }
-    mHeldSurfaces.erase(it);
 
 #if DEBUG_FRAMES
     ALOGD("releaseBufferVAAPI: released surface %#x.", surfaceId);
 #endif
 
+    if (mTransientSurfaces.erase(surfaceId) > 0) {
+        if (mVaDisplay) {
+            VAStatus vas = vaDestroySurfaces(mVaDisplay, &surfaceId, 1);
+            if (vas != VA_STATUS_SUCCESS) {
+                ALOGE("releaseBufferVAAPI: failed to destroy transient surface %#x: %s (%d).",
+                      surfaceId, vaErrorStr(vas), vas);
+            }
+        }
+        return;
+    }
+
     auto p_it = mPendingSurfaces.find(surfaceId);
 
     if (p_it != mPendingSurfaces.end()) {
 #if DEBUG_FRAMES
-    ALOGD("releaseBufferVAAPI: pending block for surface %#x is now available.", surfaceId);
+        ALOGD("releaseBufferVAAPI: pending block for surface %#x is now available.", surfaceId);
 #endif
-        mAvailableSurfaces.emplace(surfaceId, std::move(p_it->second));
+        mAvailableSurfaces[surfaceId] = std::move(p_it->second);
         mPendingSurfaces.erase(p_it);
     }
 }
 
 std::shared_ptr<C2Buffer> C2FFMPEGVideoDecodeComponent::getOutputBufferVAAPI() {
+    if (!mFrame->hw_frames_ctx) {
+        ALOGE("getOutputBufferVAAPI: missing hw_frames_ctx.");
+        return nullptr;
+    }
     AVHWFramesContext* hwfc = (AVHWFramesContext*)mFrame->hw_frames_ctx->data;
     AVVAAPIDeviceContext* hwctx = (AVVAAPIDeviceContext*)hwfc->device_ctx->hwctx;
     VASurfaceID surfaceId = (uintptr_t)mFrame->data[3];
-    std::shared_ptr<C2GraphicBlock> block;
 
     auto it = mHeldSurfaces.find(surfaceId);
-    if (it == mHeldSurfaces.end()) {
-        LOG_ALWAYS_FATAL("getOutputBufferVAAPI: invalid surface %#x.", surfaceId);
-    } else if (!it->second) {
-        LOG_ALWAYS_FATAL("getOutputBufferVAAPI: surface %#x does not have a graphic block.", surfaceId);
+    if (it == mHeldSurfaces.end() || !it->second) {
+        ALOGE("getOutputBufferVAAPI: invalid or missing graphic block for surface %#x.", surfaceId);
+        return nullptr;
     }
 
     vaSyncSurface(hwctx->display, surfaceId);
-    block = std::move(it->second);
+    // Keep the graphic block referenced in mHeldSurfaces until FFmpeg releases the
+    // VA surface, so repeated display of the same reference surface (e.g. VP9/AV1
+    // show_existing_frame) succeeds without crashing.
+    std::shared_ptr<C2GraphicBlock> block = it->second;
 
-    return createGraphicBuffer(std::move(block), C2Rect(mFrame->width, mFrame->height));
+    return createGraphicBuffer(block, C2Rect(mFrame->width, mFrame->height));
 }
 
 void C2FFMPEGVideoDecodeComponent::deInitDecoderVAAPI() {
-    AVHWFramesContext* hwfc = (AVHWFramesContext*)mCtx->hw_frames_ctx->data;
-    AVVAAPIDeviceContext* hwctx = (AVVAAPIDeviceContext*)hwfc->device_ctx->hwctx;
     VAStatus vas;
 
     mHeldSurfaces.clear();
     mPendingSurfaces.clear();
     mAvailableSurfaces.clear();
-    for (auto& entry : mSurfaces) {
-        vas = vaDestroySurfaces(hwctx->display, &entry.second.surfaceId, 1);
-        if (vas != VA_STATUS_SUCCESS) {
-            ALOGE("deInitDecoderVAAPI: failed to destroy surface %#x: %s (%d).",
-                  entry.second.surfaceId, vaErrorStr(vas), vas);
-        }
+    if (mVaDisplay) {
+        for (auto& entry : mSurfaces) {
+            vas = vaDestroySurfaces(mVaDisplay, &entry.second.surfaceId, 1);
+            if (vas != VA_STATUS_SUCCESS) {
+                ALOGE("deInitDecoderVAAPI: failed to destroy surface %#x: %s (%d).",
+                      entry.second.surfaceId, vaErrorStr(vas), vas);
+            }
 #if DEBUG_FRAMES
-        else {
-            ALOGD("deInitDecoderVAAPI: destroyed surface %#x.", entry.second.surfaceId);
-        }
+            else {
+                ALOGD("deInitDecoderVAAPI: destroyed surface %#x.", entry.second.surfaceId);
+            }
 #endif
+        }
+        for (VASurfaceID surfaceId : mTransientSurfaces) {
+            vas = vaDestroySurfaces(mVaDisplay, &surfaceId, 1);
+            if (vas != VA_STATUS_SUCCESS) {
+                ALOGE("deInitDecoderVAAPI: failed to destroy transient surface %#x: %s (%d).",
+                      surfaceId, vaErrorStr(vas), vas);
+            }
+        }
     }
     mSurfaces.clear();
+    mTransientSurfaces.clear();
 }
 
 extern "C" struct VAAPIHWContextType {
@@ -1677,24 +1851,22 @@ static void freeVAAPIHWContextType(AVHWDeviceContext* ctx) {
 
     ctx_internal->hw_type = type->parent_hw_type;
     ctx->free = type->parent_free;
-    ctx->free(ctx);
+    if (ctx->free) {
+        ctx->free(ctx);
+    }
     av_freep(&type);
 }
 
-static int framesInitYUV(AVHWFramesContext* ctx) {
-    ctx->initial_pool_size = 0;
-    ctx->pool = (AVBufferPool*)1;
-    return 0;
-}
-
-static int framesInit(AVHWFramesContext* ctx) {
+int C2FFMPEGVideoDecodeComponent::framesInitVAAPI(AVHWFramesContext* ctx) {
     const FFHWDeviceContext* device_ctx_internal = (FFHWDeviceContext*)ctx->device_ctx;
     const VAAPIHWContextType* type = (VAAPIHWContextType*)device_ctx_internal->hw_type;
+    C2FFMPEGVideoDecodeComponent* component = type->component;
 
-    // Call the original FFmpeg VAAPI frames_init.
-    // This creates the real AVBufferPool required for the decoder
-    // to allocate its own YUV surfaces when our get_buffer returns ENOSYS.
-    if (type->parent_hw_type && type->parent_hw_type->frames_init) {
+    bool needInternalPool =
+        (component->mUtils->getPixelFormatType() != PixelFormatType::YUV_420) ||
+        (ctx->sw_format != AV_PIX_FMT_NV12 && ctx->sw_format != AV_PIX_FMT_YUV420P);
+
+    if (needInternalPool && type->parent_hw_type && type->parent_hw_type->frames_init) {
         return type->parent_hw_type->frames_init(ctx);
     }
 
@@ -1703,12 +1875,12 @@ static int framesInit(AVHWFramesContext* ctx) {
     return 0;
 }
 
-static void framesUninit(AVHWFramesContext* ctx) {
+void C2FFMPEGVideoDecodeComponent::framesUninitVAAPI(AVHWFramesContext* ctx) {
     const FFHWDeviceContext* device_ctx_internal = (FFHWDeviceContext*)ctx->device_ctx;
     const VAAPIHWContextType* type = (VAAPIHWContextType*)device_ctx_internal->hw_type;
 
-    // Clean up the internal pool we allowed to be created
-    if (type->parent_hw_type && type->parent_hw_type->frames_uninit) {
+    if (ctx->pool != (AVBufferPool*)1 &&
+        type->parent_hw_type && type->parent_hw_type->frames_uninit) {
         type->parent_hw_type->frames_uninit(ctx);
     }
 }
@@ -1717,16 +1889,17 @@ void C2FFMPEGVideoDecodeComponent::openDecoderVAAPI() {
     AVHWDeviceContext* device_ctx = (AVHWDeviceContext*)mCtx->hw_device_ctx->data;
     FFHWDeviceContext* device_ctx_internal = (FFHWDeviceContext*)device_ctx;
     VAAPIHWContextType* type = (VAAPIHWContextType*)av_mallocz(sizeof(VAAPIHWContextType));
+    if (!type) {
+        ALOGE("openDecoderVAAPI: oom for VAAPIHWContextType");
+        return;
+    }
+
+    mVaDisplay = ((AVVAAPIDeviceContext*)device_ctx->hwctx)->display;
 
     type->hw_type = *device_ctx_internal->hw_type;
     type->hw_type.frames_get_buffer = framesGetBufferVAAPI;
-    if (mUseDrmPrime && mUtils->getPixelFormatType() != PixelFormatType::YUV_420) {
-        type->hw_type.frames_init = framesInit;
-        type->hw_type.frames_uninit = framesUninit;
-    } else {
-        type->hw_type.frames_init = framesInitYUV;
-        type->hw_type.frames_uninit = NULL;
-    }
+    type->hw_type.frames_init = framesInitVAAPI;
+    type->hw_type.frames_uninit = framesUninitVAAPI;
     type->parent_hw_type = device_ctx_internal->hw_type;
     type->parent_free = device_ctx->free;
     type->component = this;
@@ -1742,9 +1915,10 @@ int C2FFMPEGVideoDecodeComponent::framesGetBufferVAAPI(AVHWFramesContext* ctx, A
     // Try to allocate using our custom logic (Gralloc)
     int err = type->component->getBufferVAAPI(ctx, frame, false);
 
-    // If our component says "I don't handle this format" (ENOSYS), 
-    // fall back to the default FFmpeg VAAPI allocator.
-    if (err == AVERROR(ENOSYS) && type->component->mUtils->getPixelFormatType() != PixelFormatType::YUV_420) {
+    // If our component says "I don't handle this format" (ENOSYS) and FFmpeg
+    // initialized its internal pool, fall back to the default VAAPI allocator.
+    if (err == AVERROR(ENOSYS) && ctx->pool != (AVBufferPool*)1 &&
+        type->parent_hw_type && type->parent_hw_type->frames_get_buffer) {
         return type->parent_hw_type->frames_get_buffer(ctx, frame);
     }
 
