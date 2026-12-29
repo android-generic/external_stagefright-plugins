@@ -25,7 +25,7 @@
 
 namespace android {
 
-constexpr size_t kMaxDimension = 4080;
+constexpr size_t kMaxDimension = 4096;
 
 C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
         const C2FFMPEGComponentInfo* componentInfo,
@@ -221,12 +221,6 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
     std::shared_ptr<C2StreamColorInfo::output> defaultColorInfo = nullptr;
 
     if (mUtils->getPixelFormat(false) == HAL_PIXEL_FORMAT_YV12) {
-        C2ChromaOffsetStruct locations[1] = { C2ChromaOffsetStruct::ITU_YUV_420_0() };
-        defaultColorInfo =
-                C2StreamColorInfo::output::AllocShared(
-                        1u, 0u, 8u /* bitDepth */, C2Color::YUV_420);
-        memcpy(defaultColorInfo->m.locations, locations, sizeof(locations));
-
         defaultColorInfo =
                 C2StreamColorInfo::output::AllocShared(
                         { C2ChromaOffsetStruct::ITU_YUV_420_0() },
@@ -264,6 +258,13 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
                                 0u, GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_COMPOSER))
             .withFields({C2F(mConsumerUsage, value).any()})
             .withSetter(Setter<decltype(*mConsumerUsage)>::StrictValueWithNoDeps)
+            .build());
+
+    addParameter(
+            DefineParam(mLowLatency, C2_PARAMKEY_LOW_LATENCY_MODE)
+            .withDefault(new C2GlobalLowLatencyModeTuning(C2_FALSE))
+            .withFields({C2F(mLowLatency, value).oneOf({C2_FALSE, C2_TRUE})})
+            .withSetter(Setter<decltype(*mLowLatency)>::StrictValueWithNoDeps)
             .build());
 }
 

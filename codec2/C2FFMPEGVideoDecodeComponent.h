@@ -18,8 +18,10 @@
 #ifndef C2_FFMPEG_VIDEO_DECODE_COMPONENT_H
 #define C2_FFMPEG_VIDEO_DECODE_COMPONENT_H
 
+#include <atomic>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <SimpleC2Component.h>
 #include "C2FFMPEGCommon.h"
@@ -36,7 +38,7 @@ typedef std::pair<uint64_t, uint64_t> PendingWork;
 
 class C2FFMPEGVideoDecodeComponent : public SimpleC2Component {
 public:
-    inline static bool mAV1CanUseHwaccel = true;
+    inline static std::atomic<bool> mAV1CanUseHwaccel{true};
     explicit C2FFMPEGVideoDecodeComponent(
         const C2FFMPEGComponentInfo* componentInfo,
         const std::shared_ptr<C2FFMPEGVideoDecodeInterface>& intf);
@@ -74,21 +76,24 @@ private:
     void popPendingWork(const std::unique_ptr<C2Work>& work);
     void prunePendingWorksUntil(const std::unique_ptr<C2Work>& work);
 
-#ifdef CONFIG_VAAPI
+#if CONFIG_VAAPI
     void openDecoderVAAPI();
     void deInitDecoderVAAPI();
     int getBufferVAAPI(AVHWFramesContext* ctx, AVFrame* frame, bool forceAllocator = false);
     void releaseBufferVAAPI(VASurfaceID surfaceId);
     std::shared_ptr<C2Buffer> getOutputBufferVAAPI();
+    static int framesInitVAAPI(AVHWFramesContext* ctx);
+    static void framesUninitVAAPI(AVHWFramesContext* ctx);
     static int framesGetBufferVAAPI(AVHWFramesContext* ctx, AVFrame* frame);
     static void framesReleaseBufferVAAPI(void* opaque, uint8_t* data);
 
+    VADisplay mVaDisplay = NULL;
     VAConfigID mVppConfigId = VA_INVALID_ID;
     VAContextID mVppContextId = VA_INVALID_ID;
     int32_t mVppWidth = 0;
     int32_t mVppHeight = 0;
     // Helper to clean up VPP resources
-    void destroyVppContext();    
+    void destroyVppContext();
     // The optimized converter function
     int vaapi_vpp_convert(AVFrame *src, AVFrame *dst);
 #endif
@@ -133,6 +138,7 @@ private:
 
     std::shared_ptr<C2BlockPool> mBlockPool;
     std::unordered_map<int, SurfaceDescriptor> mSurfaces;
+    std::unordered_set<VASurfaceID> mTransientSurfaces;
     std::unordered_map<VASurfaceID, std::shared_ptr<C2GraphicBlock>> mHeldSurfaces;
     std::unordered_map<VASurfaceID, std::shared_ptr<C2GraphicBlock>> mPendingSurfaces;
     std::unordered_map<VASurfaceID, std::shared_ptr<C2GraphicBlock>> mAvailableSurfaces;
