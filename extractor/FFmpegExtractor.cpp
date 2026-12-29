@@ -214,7 +214,7 @@ uint32_t FFmpegExtractor::flags() const {
 
     uint32_t flags = CAN_PAUSE;
 
-    if (mFormatCtx->duration != AV_NOPTS_VALUE) {
+    if (mFormatCtx && mFormatCtx->duration != AV_NOPTS_VALUE) {
         flags |= CAN_SEEK_BACKWARD | CAN_SEEK_FORWARD | CAN_SEEK;
     }
 
@@ -286,6 +286,7 @@ int FFmpegExtractor::checkExtradata(AVCodecParameters *avpar)
             if (avcodec_parameters_copy((*bsfc)->par_in, avpar)
                     || av_bsf_init(*bsfc)) {
                 ALOGE("[%s] (%s) cannot initialize bitstream filter", type, name);
+                av_bsf_free(bsfc);
                 *defersToCreateTrack = false;
                 return -1;
             }
@@ -366,7 +367,7 @@ media_status_t FFmpegExtractor::setVideoFormat(AVStream *stream, AMediaFormat *m
 
     switch(avpar->codec_id) {
     case AV_CODEC_ID_H264:
-        if (avpar->extradata[0] == 1) {
+        if (avpar->extradata && avpar->extradata_size > 0 && avpar->extradata[0] == 1) {
             ret = setAVCFormat(avpar, meta);
         } else {
             ret = setH264Format(avpar, meta);
@@ -457,7 +458,9 @@ media_status_t FFmpegExtractor::setVideoFormat(AVStream *stream, AMediaFormat *m
 
         if (aspect_ratio <= 0.0)
             aspect_ratio = 1.0;
-        aspect_ratio *= (float)avpar->width / (float)avpar->height;
+        if (avpar->height > 0) {
+            aspect_ratio *= (float)avpar->width / (float)avpar->height;
+        }
 
         /* XXX: we suppose the screen has a 1.0 pixel ratio */
         height = avpar->height;
@@ -660,6 +663,7 @@ int FFmpegExtractor::streamComponentOpen(int streamIndex)
 
         ret = checkExtradata(avpar);
         if (ret != 1) {
+            AMediaFormat_delete(meta);
             if (ret == -1) {
                 // disable the stream
                 mVideoStreamIdx = -1;
@@ -679,6 +683,7 @@ int FFmpegExtractor::streamComponentOpen(int streamIndex)
 #endif
         if (setVideoFormat(mVideoStream, meta) != AMEDIA_OK) {
             ALOGE("[%s] setVideoFormat failed", type);
+            AMediaFormat_delete(meta);
             return -1;
         }
 
@@ -702,6 +707,7 @@ int FFmpegExtractor::streamComponentOpen(int streamIndex)
 
         ret = checkExtradata(avpar);
         if (ret != 1) {
+            AMediaFormat_delete(meta);
             if (ret == -1) {
                 // disable the stream
                 mAudioStreamIdx = -1;
@@ -721,6 +727,7 @@ int FFmpegExtractor::streamComponentOpen(int streamIndex)
 #endif
         if (setAudioFormat(mAudioStream, meta) != AMEDIA_OK) {
             ALOGE("[%s] setAudioFormat failed", type);
+            AMediaFormat_delete(meta);
             return -1;
         }
 
@@ -976,14 +983,16 @@ int FFmpegExtractor::initStreams()
     orig_nb_streams = mFormatCtx->nb_streams;
 
     err = avformat_find_stream_info(mFormatCtx, opts);
+    if (opts) {
+        for (i = 0; i < orig_nb_streams; i++)
+            av_dict_free(&opts[i]);
+        av_freep(&opts);
+    }
     if (err < 0) {
         ALOGE("avformat_find_stream_info(%s) failed: %s (%08x)", mFilename, av_err2str(err), err);
         ret = -1;
         goto fail;
     }
-    for (i = 0; i < orig_nb_streams; i++)
-        av_dict_free(&opts[i]);
-    av_freep(&opts);
 
     if (mFormatCtx->pb)
         mFormatCtx->pb->eof_reached = 0; // FIXME hack, ffplay maybe should not use url_feof() to test for the end
@@ -1110,6 +1119,7 @@ int FFmpegExtractor::feedNextPacket() {
                     memset(avpar->extradata + i, 0, AV_INPUT_BUFFER_PADDING_SIZE);
                 } else {
                     ALOGE("[video] failed to allocate new extradata");
+                    av_packet_unref(pkt);
                     return AVERROR(ENOMEM);
                 }
             } else {
@@ -1151,6 +1161,7 @@ int FFmpegExtractor::feedNextPacket() {
                         avpar->extradata_size = new_extradata_size;
                     } else {
                         ALOGE("[audio::%s] failed to allocate new extradata", mAudioBsfc->filter->name);
+                        av_packet_unref(pkt);
                         return AVERROR(ENOMEM);
                     }
                 }
@@ -1172,10 +1183,16 @@ int FFmpegExtractor::feedNextPacket() {
     // Queue frame
 
     if (pkt->stream_index == mVideoStreamIdx) {
-        packet_queue_put(mVideoQ, pkt);
+        if (packet_queue_put(mVideoQ, pkt) < 0) {
+            av_packet_unref(pkt);
+            return AVERROR_UNKNOWN;
+        }
         return mVideoStreamIdx;
     } else if (pkt->stream_index == mAudioStreamIdx) {
-        packet_queue_put(mAudioQ, pkt);
+        if (packet_queue_put(mAudioQ, pkt) < 0) {
+            av_packet_unref(pkt);
+            return AVERROR_UNKNOWN;
+        }
         return mAudioStreamIdx;
     } else {
         av_packet_unref(pkt);
@@ -1202,6 +1219,7 @@ int FFmpegExtractor::getPacket(int trackIndex, AVPacket *pkt) {
                 return 0;
             } else {
                 ALOGV("[%s] (seek) drop non key frame", type);
+                av_packet_unref(pkt);
             }
         } else if (err < 0) {
             return AVERROR_UNKNOWN;
@@ -1271,7 +1289,7 @@ FFmpegSource::FFmpegSource(
 
         const uint8_t *ptr = (const uint8_t *)data;
 
-        CHECK(size >= 7);
+        CHECK(size >= 23);
         //CHECK_EQ((unsigned)ptr[0], 1u);  // configurationVersion == 1
 
         // The number of bytes used to encode the length of a NAL unit.
@@ -1358,8 +1376,14 @@ retry:
         mFirstKeyPktTimestamp = pktTS;
     }
 
-    MediaBufferHelper *mediaBuffer;
-    mBufferGroup->acquire_buffer(&mediaBuffer, false, pkt.size + AV_INPUT_BUFFER_PADDING_SIZE);
+    MediaBufferHelper *mediaBuffer = NULL;
+    status = mBufferGroup->acquire_buffer(&mediaBuffer, false, pkt.size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (status != AMEDIA_OK || !mediaBuffer) {
+        ALOGE("[%s] failed to acquire media buffer (status=%d)",
+              av_get_media_type_string(mMediaType), status);
+        av_packet_unref(&pkt);
+        return status != AMEDIA_OK ? status : AMEDIA_ERROR_UNKNOWN;
+    }
     AMediaFormat_clear(mediaBuffer->meta_data());
     mediaBuffer->set_range(0, pkt.size);
 
@@ -1922,17 +1946,18 @@ static const char *SniffFFMPEGCommon(const char *url, float *confidence, bool is
         opts = setup_find_stream_info_opts(ic, codec_opts);
         nb_streams = ic->nb_streams;
         err = avformat_find_stream_info(ic, opts);
+        if (opts) {
+            for (i = 0; i < nb_streams; i++) {
+                av_dict_free(&opts[i]);
+            }
+            av_freep(&opts);
+        }
         if (err < 0) {
             ALOGE("avformat_find_stream_info(%s) failed: %s (%08x)", url, av_err2str(err), err);
             goto fail;
         }
 
         ALOGV("probed stream info after %.2f ms", ((float)ALooper::GetNowUs() - timeNow) / 1000);
-
-        for (i = 0; i < nb_streams; i++) {
-            av_dict_free(&opts[i]);
-        }
-        av_freep(&opts);
 
         av_dump_format(ic, 0, url, 0);
     }
@@ -2124,7 +2149,7 @@ static CMediaExtractor *CreateFFMPEGExtractor(CDataSource *source, void *meta) {
 
 static const char* extensions[] = {
     "adts",
-    "dm", "m2ts", "mp3d", "wmv", "asf", "flv", ".ra",
+    "dm", "m2ts", "mp3d", "wmv", "asf", "flv", "ra",
     "rm", "rmvb", "ac3", "ape", "dts", "mp1", "mp2",
     "f4v", "hlv", "nrg", "m2v", "swf", "vc1", "vob",
     "divx", "qcp", "ec3"
