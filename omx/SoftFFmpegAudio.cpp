@@ -46,8 +46,6 @@ static void InitOMXParams(T *params) {
     params->nVersion.s.nStep = 0;
 }
 
-int64_t *SoftFFmpegAudio::sAudioClock;
-
 SoftFFmpegAudio::SoftFFmpegAudio(
         const char *name,
         const char *componentRole,
@@ -73,7 +71,8 @@ SoftFFmpegAudio::SoftFFmpegAudio(
       mResampledData(NULL),
       mResampledDataSize(0),
       mOutputPortSettingsChange(NONE),
-      mReconfiguring(false) {
+      mReconfiguring(false),
+      mAudioClock(0) {
 
     setAudioClock(0);
 
@@ -196,13 +195,13 @@ void SoftFFmpegAudio::deinitVorbisHdr() {
 }
 
 status_t SoftFFmpegAudio::initDecoder(enum AVCodecID codecID) {
-    status_t status;
-
-    status = initFFmpeg();
-    if (status != OK) {
-        return NO_INIT;
+    if (!mFFmpegAlreadyInited) {
+        status_t status = initFFmpeg();
+        if (status != OK) {
+            return NO_INIT;
+        }
+        mFFmpegAlreadyInited = true;
     }
-    mFFmpegAlreadyInited = true;
 
     mCtx = avcodec_alloc_context3(NULL);
     if (!mCtx) {
@@ -227,21 +226,13 @@ status_t SoftFFmpegAudio::initDecoder(enum AVCodecID codecID) {
 }
 
 void SoftFFmpegAudio::deInitDecoder() {
+    deinitVorbisHdr();
     if (mCtx) {
-        if (!mCtx->extradata) {
-            av_free(mCtx->extradata);
-            mCtx->extradata = NULL;
-            mCtx->extradata_size = 0;
+        if (avcodec_is_open(mCtx)) {
+            avcodec_flush_buffers(mCtx);
         }
-
-        deinitVorbisHdr();
-
-        if (mCodecAlreadyOpened) {
-            avcodec_free_context(&mCtx);
-            mCodecAlreadyOpened = false;
-        }
-        av_free(mCtx);
-        mCtx = NULL;
+        avcodec_free_context(&mCtx);
+        mCodecAlreadyOpened = false;
     }
     if (mFrame) {
         av_frame_free(&mFrame);
@@ -301,12 +292,12 @@ OMX_ERRORTYPE SoftFFmpegAudio::internalGetParameter(
                 }
             }
 
+            profile->nChannels = mAudioTgtChannels;
+            profile->nSamplingRate = mAudioTgtFreq;
+
             if (ACodec::getOMXChannelMapping(mAudioTgtChannels, profile->eChannelMapping) != OK) {
                 return OMX_ErrorNone;
             }
-
-            profile->nChannels = mAudioTgtChannels;
-            profile->nSamplingRate = mAudioTgtFreq;
 
             //mCtx has been updated(adjustAudioParams)!
             ALOGV("get pcm params, nChannels:%u, nSamplingRate:%u, nBitPerSample:%u",
@@ -640,12 +631,13 @@ void SoftFFmpegAudio::adjustAudioParams() {
 
     // let android audio mixer to downmix if there is no multichannel output
     // and use number of channels from the source file, useful for HDMI/offload output
-    mAudioTgtChannels = mCtx->ch_layout.nb_channels;
+    if (mCtx->ch_layout.nb_channels > 0) {
+        mAudioTgtChannels = mCtx->ch_layout.nb_channels;
+    }
 
-    mAudioTgtFreq = FFMIN(192000, FFMAX(8000, mCtx->sample_rate));
-
-    mAudioTgtChannels = mCtx->ch_layout.nb_channels;
-    mAudioTgtFreq = mCtx->sample_rate;
+    if (mCtx->sample_rate > 0) {
+        mAudioTgtFreq = FFMIN(192000, FFMAX(8000, mCtx->sample_rate));
+    }
 
     ALOGV("adjustAudioParams: [channels=%d freq=%d fmt=%s]",
             mCtx->ch_layout.nb_channels, mCtx->sample_rate, av_get_sample_fmt_name(mAudioTgtFmt));
@@ -1019,6 +1011,11 @@ int32_t SoftFFmpegAudio::handleVorbisExtradata(OMX_BUFFERHEADERTYPE *inHeader)
     int len = inHeader->nFilledLen;
     int index = 0;
 
+    if (!p || len <= 0) {
+        ALOGE("empty vorbis codec config");
+        return ERR_INVALID_PARAM;
+    }
+
     if (p[0] == 1) {
         index = 0;
     } else if (p[0] == 3) {
@@ -1028,6 +1025,12 @@ int32_t SoftFFmpegAudio::handleVorbisExtradata(OMX_BUFFERHEADERTYPE *inHeader)
     } else {
         ALOGE("error vorbis codec config");
         return ERR_INVALID_PARAM;
+    }
+
+    if (mVorbisHeaderStart[index]) {
+        av_free(mVorbisHeaderStart[index]);
+        mVorbisHeaderStart[index] = NULL;
+        mVorbisHeaderLen[index] = 0;
     }
 
     mVorbisHeaderStart[index] = (uint8_t *)av_mallocz(len);
@@ -1062,15 +1065,17 @@ int32_t SoftFFmpegAudio::handleExtradata() {
                     ALOGE("ffmpeg audio decoder failed to alloc vorbis extradata memory.");
                     return ret;
                 }
-            } else {
+            } else if (inHeader->nFilledLen > 0) {
                 int orig_extradata_size = mCtx->extradata_size;
-                mCtx->extradata_size += inHeader->nFilledLen;
-                mCtx->extradata = (uint8_t *)av_realloc(mCtx->extradata,
-                    mCtx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!mCtx->extradata) {
+                int new_extradata_size = orig_extradata_size + inHeader->nFilledLen;
+                uint8_t *new_extradata = (uint8_t *)av_realloc(mCtx->extradata,
+                    new_extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+                if (!new_extradata) {
                     ALOGE("ffmpeg audio decoder failed to alloc extradata memory.");
                     return ERR_OOM;
                 }
+                mCtx->extradata = new_extradata;
+                mCtx->extradata_size = new_extradata_size;
 
                 memcpy(mCtx->extradata + orig_extradata_size,
                     inHeader->pBuffer + inHeader->nOffset, inHeader->nFilledLen);
@@ -1187,30 +1192,35 @@ void SoftFFmpegAudio::initPacket(AVPacket *pkt,
 }
 
 int32_t SoftFFmpegAudio::decodeAudio() {
-    int len = 0;
-    int gotFrm = false;
+    int sendErr = 0;
+    int recvErr = 0;
     int32_t ret = ERR_OK;
-    uint32_t inputBufferUsedLength = 0;
-    bool is_flush = (mEOSStatus == OUTPUT_FRAMES_FLUSHED);
+    bool is_flush = (mEOSStatus == INPUT_EOS_SEEN);
     List<BufferInfo *> &inQueue = getPortQueue(kInputPortIndex);
     BufferInfo *inInfo = NULL;
     OMX_BUFFERHEADERTYPE *inHeader = NULL;
 
     CHECK_EQ(mResampledDataSize, 0);
 
-    if (!is_flush && !inQueue.empty()) {
+    if (!inQueue.empty()) {
         inInfo = *inQueue.begin();
         if (inInfo != NULL)  {
             inHeader = inInfo->mHeader;
-
-            if (mInputBufferSize == 0) {
+            if (is_flush && inHeader && inHeader->nFilledLen == 0) {
+                // Return the empty EOS input buffer and send a NULL flush packet.
+                inQueue.erase(inQueue.begin());
+                inInfo->mOwnedByUs = false;
+                notifyEmptyBufferDone(inHeader);
+                inInfo = NULL;
+                inHeader = NULL;
+            } else if (inHeader && mInputBufferSize == 0) {
                 updateTimeStamp(inHeader);
                 mInputBufferSize = inHeader->nFilledLen;
             }
         }
     }
 
-    if (mEOSStatus == INPUT_EOS_SEEN && (!inHeader || inHeader->nFilledLen == 0)
+    if (is_flush && (!inHeader || inHeader->nFilledLen == 0)
         && !(mCtx->codec->capabilities & AV_CODEC_CAP_DELAY)) {
         return ERR_FLUSHED;
     }
@@ -1224,67 +1234,49 @@ int32_t SoftFFmpegAudio::decodeAudio() {
     }
 
     initPacket(mPacket, inHeader);
-    len = avcodec_send_packet(mCtx, mPacket);
+    sendErr = avcodec_send_packet(mCtx, mPacket);
     av_packet_unref(mPacket);
 
-    if (len < 0 && len != AVERROR(EAGAIN)) {
-        ALOGE("ffmpeg audio decoder failed to send packet. (%d)", len);
+    bool packetConsumed = (sendErr != AVERROR(EAGAIN));
+    if (sendErr < 0 && sendErr != AVERROR(EAGAIN) && !(sendErr == AVERROR_EOF && !inHeader)) {
+        ALOGE("ffmpeg audio decoder failed to send packet. (%d)", sendErr);
         // don't send error to OMXCodec, skip packet!
     }
 
-    len = avcodec_receive_frame(mCtx, mFrame);
+    recvErr = avcodec_receive_frame(mCtx, mFrame);
 
-    if (len == 0 || len == AVERROR(EAGAIN)) {
-        gotFrm = (len == 0);
-        len = mInputBufferSize;
-    }
-
-    //a negative error code is returned if an error occurred during decoding
-    if (len < 0) {
-        ALOGW("ffmpeg audio decoder err, we skip the frame and play silence instead");
+    if (recvErr == 0) {
+        ret = resampleAudio();
+    } else if (recvErr == AVERROR_EOF) {
+        ALOGI("ffmpeg audio decoder reached EOF during flush.");
+        ret = ERR_FLUSHED;
+    } else if (recvErr == AVERROR(EAGAIN)) {
+        if (is_flush && !inHeader) {
+            ALOGI("ffmpeg audio decoder failed to get more frames when flush.");
+            ret = ERR_FLUSHED;
+        } else {
+            ret = ERR_NO_FRM;
+        }
+    } else {
+        ALOGW("ffmpeg audio decoder err (%d), we skip the frame and play silence instead", recvErr);
         mResampledData = mSilenceBuffer;
         mResampledDataSize = kOutputBufferSize;
         ret = ERR_OK;
-    } else {
-#if DEBUG_PKT
-        ALOGV("ffmpeg audio decoder, consume pkt len: %d", len);
-#endif
-        if (!gotFrm) {
-#if DEBUG_FRM
-            ALOGI("ffmpeg audio decoder failed to get frame.");
-#endif
-            //stop sending empty packets if the decoder is finished
-            if (is_flush && mCtx->codec->capabilities & AV_CODEC_CAP_DELAY) {
-                ALOGI("ffmpeg audio decoder failed to get more frames when flush.");
-                ret = ERR_FLUSHED;
-            } else {
-                ret = ERR_NO_FRM;
-            }
-        } else {
-            ret = resampleAudio();
-        }
     }
 
-    if (!is_flush) {
-        if (len < 0) {
-            //if error, we skip the frame 
-            inputBufferUsedLength = mInputBufferSize;
-        } else {
-            inputBufferUsedLength = len;
-        }
+    if (inHeader != NULL && packetConsumed) {
+        uint32_t inputBufferUsedLength = mInputBufferSize;
         mInputBufferSize -= inputBufferUsedLength;
 
-        if (inHeader != NULL) {
-            CHECK_GE(inHeader->nFilledLen, inputBufferUsedLength);
-            inHeader->nOffset += inputBufferUsedLength;
-            inHeader->nFilledLen -= inputBufferUsedLength;
+        CHECK_GE(inHeader->nFilledLen, inputBufferUsedLength);
+        inHeader->nOffset += inputBufferUsedLength;
+        inHeader->nFilledLen -= inputBufferUsedLength;
 
-            if (inHeader->nFilledLen == 0) {
-                CHECK_EQ(mInputBufferSize, 0);
-                inQueue.erase(inQueue.begin());
-                inInfo->mOwnedByUs = false;
-                notifyEmptyBufferDone(inHeader);
-            }
+        if (inHeader->nFilledLen == 0) {
+            CHECK_EQ(mInputBufferSize, 0);
+            inQueue.erase(inQueue.begin());
+            inInfo->mOwnedByUs = false;
+            notifyEmptyBufferDone(inHeader);
         }
     }
 
@@ -1296,25 +1288,46 @@ int32_t SoftFFmpegAudio::decodeAudio() {
 #endif
 
 int32_t SoftFFmpegAudio::resampleAudio() {
-    size_t dataSize = 0;
+    if (mAudioTgtFmt == AV_SAMPLE_FMT_NONE) {
+        mAudioTgtFmt = AV_SAMPLE_FMT_FLT;
+    }
+    if (mAudioTgtChannels == 0 && mFrame->ch_layout.nb_channels > 0) {
+        mAudioTgtChannels = mFrame->ch_layout.nb_channels;
+    }
+    if (mAudioTgtFreq == 0 && mFrame->sample_rate > 0) {
+        mAudioTgtFreq = mFrame->sample_rate;
+    }
+    if (mFrame->nb_samples <= 0 || mFrame->ch_layout.nb_channels <= 0 ||
+        mAudioTgtChannels == 0 || mAudioTgtFreq == 0) {
+        ALOGE("Invalid audio parameters (samples=%d, src_ch=%d, tgt_ch=%u, tgt_freq=%u)",
+              mFrame->nb_samples, mFrame->ch_layout.nb_channels, mAudioTgtChannels, mAudioTgtFreq);
+        return ERR_INVALID_PARAM;
+    }
 
-    dataSize = av_samples_get_buffer_size(NULL, mFrame->ch_layout.nb_channels,
+    int dataSize = av_samples_get_buffer_size(NULL, mFrame->ch_layout.nb_channels,
             mFrame->nb_samples, (enum AVSampleFormat)mFrame->format, 1);
+    if (dataSize < 0) {
+        ALOGE("av_samples_get_buffer_size() failed (%d)", dataSize);
+        return ERR_INVALID_PARAM;
+    }
 
 #if DEBUG_FRM
     ALOGV("ffmpeg audio decoder, nb_samples:%d, get buffer size:%d",
             mFrame->nb_samples, dataSize);
 #endif
 
-    // Create if we're reconfiguring, if the format changed mid-stream, or
-    // if the output format is actually different
-    if ((mReconfiguring && mSwrCtx) || (!mSwrCtx
-            && (mFrame->format != mAudioSrcFmt
-                || mFrame->ch_layout.nb_channels != mAudioSrcChannels
-                || (unsigned int)mFrame->sample_rate != mAudioSrcFreq
-                || mAudioSrcFmt != mAudioTgtFmt
-                || mAudioSrcChannels != mAudioTgtChannels
-                || mAudioSrcFreq != mAudioTgtFreq))) {
+    bool srcChanged = (mFrame->format != mAudioSrcFmt
+            || (uint32_t)mFrame->ch_layout.nb_channels != mAudioSrcChannels
+            || (uint32_t)mFrame->sample_rate != mAudioSrcFreq);
+    bool needResample = (mFrame->format != mAudioTgtFmt
+            || (uint32_t)mFrame->ch_layout.nb_channels != mAudioTgtChannels
+            || (uint32_t)mFrame->sample_rate != mAudioTgtFreq
+            || av_sample_fmt_is_planar((enum AVSampleFormat)mFrame->format)
+            || mFrame->ch_layout.order != AV_CHANNEL_ORDER_NATIVE);
+
+    // Create or recreate swr context if reconfiguring, if input parameters changed
+    // mid-stream, or if conversion is needed and we don't have one yet.
+    if ((mReconfiguring || srcChanged) || (!mSwrCtx && needResample)) {
 #ifdef LIBAV_CONFIG_H
         if (!mSwrCtx) {
 #else
@@ -1322,44 +1335,50 @@ int32_t SoftFFmpegAudio::resampleAudio() {
             swr_free(&mSwrCtx);
         }
 
-        AVChannelLayout channelLayout;
+        if (needResample) {
+            AVChannelLayout channelLayout;
 
-        av_channel_layout_default(&channelLayout, mAudioTgtChannels);
-        swr_alloc_set_opts2(&mSwrCtx,
-                &channelLayout, mAudioTgtFmt, mAudioTgtFreq,
-                &mFrame->ch_layout, (enum AVSampleFormat)mFrame->format, mFrame->sample_rate,
-                0, NULL);
-        av_channel_layout_uninit(&channelLayout);
-        if (!mSwrCtx || swr_init(mSwrCtx) < 0) {
-#endif
-            ALOGE("Cannot create sample rate converter for conversion "
-                    "of %d Hz %s %d channels to %d Hz %s %d channels!",
+            av_channel_layout_default(&channelLayout, mAudioTgtChannels);
+            swr_alloc_set_opts2(&mSwrCtx,
+                    &channelLayout, mAudioTgtFmt, mAudioTgtFreq,
+                    &mFrame->ch_layout, (enum AVSampleFormat)mFrame->format, mFrame->sample_rate,
+                    0, NULL);
+            if (!mSwrCtx || swr_init(mSwrCtx) < 0) {
+                av_channel_layout_uninit(&channelLayout);
+                if (mSwrCtx) {
+                    swr_free(&mSwrCtx);
+                }
+                ALOGE("Cannot create sample rate converter for conversion "
+                        "of %d Hz %s %d channels to %d Hz %s %d channels!",
+                        mFrame->sample_rate,
+                        av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
+                        mFrame->ch_layout.nb_channels,
+                        mAudioTgtFreq,
+                        av_get_sample_fmt_name(mAudioTgtFmt),
+                        mAudioTgtChannels);
+                return ERR_SWR_INIT_FAILED;
+            }
+
+            char src_layout_name[1024] = {0};
+            char tgt_layout_name[1024] = {0};
+            av_channel_layout_describe(&mFrame->ch_layout,
+                    src_layout_name, sizeof(src_layout_name));
+            av_channel_layout_describe(&channelLayout,
+                    tgt_layout_name, sizeof(tgt_layout_name));
+            av_channel_layout_uninit(&channelLayout);
+            ALOGI("Create sample rate converter for conversion "
+                    "of %d Hz %s %d channels(%s) "
+                    "to %d Hz %s %d channels(%s)!",
                     mFrame->sample_rate,
                     av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
                     mFrame->ch_layout.nb_channels,
+                    src_layout_name,
                     mAudioTgtFreq,
                     av_get_sample_fmt_name(mAudioTgtFmt),
-                    mAudioTgtChannels);
-            return ERR_SWR_INIT_FAILED;
+                    mAudioTgtChannels,
+                    tgt_layout_name);
         }
-
-        char src_layout_name[1024] = {0};
-        char tgt_layout_name[1024] = {0};
-        av_channel_layout_describe(&mFrame->ch_layout,
-                src_layout_name, sizeof(src_layout_name));
-        av_channel_layout_describe(&channelLayout,
-                tgt_layout_name, sizeof(tgt_layout_name));
-        ALOGI("Create sample rate converter for conversion "
-                "of %d Hz %s %d channels(%s) "
-                "to %d Hz %s %d channels(%s)!",
-                mFrame->sample_rate,
-                av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
-                mFrame->ch_layout.nb_channels,
-                src_layout_name,
-                mAudioTgtFreq,
-                av_get_sample_fmt_name(mAudioTgtFmt),
-                mAudioTgtChannels,
-                tgt_layout_name);
+#endif
 
         mAudioSrcChannels = mFrame->ch_layout.nb_channels;
         mAudioSrcFreq = mFrame->sample_rate;
@@ -1372,8 +1391,13 @@ int32_t SoftFFmpegAudio::resampleAudio() {
 #else
         const uint8_t **in = (const uint8_t **)mFrame->extended_data;
         uint8_t *out[] = {mAudioBuffer};
-        int out_count = sizeof(mAudioBuffer) / mAudioTgtChannels / av_get_bytes_per_sample(mAudioTgtFmt);
-        int out_size  = av_samples_get_buffer_size(NULL, mAudioTgtChannels, out_count, mAudioTgtFmt, 0);
+        int bytesPerSample = av_get_bytes_per_sample(mAudioTgtFmt);
+        if (bytesPerSample <= 0) {
+            ALOGE("Invalid target sample format %d", mAudioTgtFmt);
+            return ERR_INVALID_PARAM;
+        }
+        int out_count = sizeof(mAudioBuffer) / mAudioTgtChannels / bytesPerSample;
+        int out_size  = av_samples_get_buffer_size(NULL, mAudioTgtChannels, out_count, mAudioTgtFmt, 1);
         int len2 = 0;
         if (out_size < 0) {
             ALOGE("av_samples_get_buffer_size() failed");
@@ -1390,13 +1414,13 @@ int32_t SoftFFmpegAudio::resampleAudio() {
             swr_init(mSwrCtx);
         }
         mResampledData = mAudioBuffer;
-        mResampledDataSize = len2 * mAudioTgtChannels * av_get_bytes_per_sample(mAudioTgtFmt);
+        mResampledDataSize = len2 * mAudioTgtChannels * bytesPerSample;
 
 #if DEBUG_FRM
         ALOGV("ffmpeg audio decoder(resample), mFrame->nb_samples:%d, len2:%d, mResampledDataSize:%d, "
                 "src channel:%u, src fmt:%s, tgt channel:%u, tgt fmt:%s",
                 mFrame->nb_samples, len2, mResampledDataSize,
-                mFrame->channels,
+                mFrame->ch_layout.nb_channels,
                 av_get_sample_fmt_name((enum AVSampleFormat)mFrame->format),
                 mAudioTgtChannels,
                 av_get_sample_fmt_name(mAudioTgtFmt));
@@ -1421,13 +1445,6 @@ void SoftFFmpegAudio::drainOneOutputBuffer() {
     BufferInfo *outInfo = *outQueue.begin();
     CHECK(outInfo != NULL);
     OMX_BUFFERHEADERTYPE *outHeader = outInfo->mHeader;
-    List<BufferInfo *> &inQueue = getPortQueue(kInputPortIndex);
-    BufferInfo *inInfo = *inQueue.begin();
-    OMX_BUFFERHEADERTYPE *inHeader = NULL;
-
-    if (inHeader != NULL) {
-        inHeader = inInfo->mHeader;
-    }
 
     CHECK_GT(mResampledDataSize, 0);
 
@@ -1447,8 +1464,11 @@ void SoftFFmpegAudio::drainOneOutputBuffer() {
     mResampledDataSize -= copy;
 
     //update audio pts
-    size_t frames = copy / (av_get_bytes_per_sample(mAudioTgtFmt) * mAudioTgtChannels);
-    setAudioClock(getAudioClock() + ((frames * 1000000ll) / mAudioTgtFreq));
+    int bytesPerSample = av_get_bytes_per_sample(mAudioTgtFmt);
+    if (bytesPerSample > 0 && mAudioTgtChannels > 0 && mAudioTgtFreq > 0) {
+        size_t frames = copy / (bytesPerSample * mAudioTgtChannels);
+        setAudioClock(getAudioClock() + ((frames * 1000000ll) / mAudioTgtFreq));
+    }
 
 #if DEBUG_FRM
     ALOGV("ffmpeg audio decoder, fill out buffer, copy:%u, pts: %lld, clock: %lld",
@@ -1500,6 +1520,8 @@ void SoftFFmpegAudio::drainAllOutputBuffers() {
             } else if (err == ERR_FLUSHED) {
                 drainEOSOutputBuffer();
                 return;
+            } else if (err == ERR_NO_FRM) {
+                continue;
             } else {
                 CHECK_EQ(err, (int32_t)ERR_OK);
             }
@@ -1583,6 +1605,14 @@ void SoftFFmpegAudio::onQueueFilled(OMX_U32 /* portIndex */) {
 void SoftFFmpegAudio::onPortFlushCompleted(OMX_U32 portIndex) {
     ALOGV("ffmpeg audio decoder flush port(%u)", portIndex);
     if (portIndex == kInputPortIndex) {
+        if (mFrame) {
+            av_frame_unref(mFrame);
+        }
+#ifndef LIBAV_CONFIG_H
+        if (mSwrCtx) {
+            swr_free(&mSwrCtx);
+        }
+#endif
         if (mCtx && avcodec_is_open(mCtx)) {
             //Make sure that the next buffer output does not still
             //depend on fragments from the last one decoded.
@@ -1623,29 +1653,28 @@ void SoftFFmpegAudio::onPortEnableCompleted(OMX_U32 portIndex, bool enabled) {
     }
 }
 
-int64_t SoftFFmpegAudio::getAudioClock() {
-    if (sAudioClock == NULL) {
-        sAudioClock = (int64_t*) malloc(sizeof(int64_t));
-        *sAudioClock = 0;
-    }
+int64_t SoftFFmpegAudio::getAudioClock() const {
 #if DEBUG_FRM
-    ALOGV("getAudioClock: %" PRId64, *sAudioClock);
+    ALOGV("getAudioClock: %" PRId64, mAudioClock);
 #endif
-    return *sAudioClock;
+    return mAudioClock;
 }
 
 void SoftFFmpegAudio::setAudioClock(int64_t ticks) {
-    if (sAudioClock == NULL) {
-        sAudioClock = (int64_t*) malloc(sizeof(int64_t));
-    }
-    *sAudioClock = ticks;
+    mAudioClock = ticks;
 }
 
 void SoftFFmpegAudio::onReset() {
-    enum AVCodecID codecID = mCtx->codec_id;
+    enum AVCodecID codecID = mCtx ? mCtx->codec_id : AV_CODEC_ID_NONE;
     deInitDecoder();
     initDecoder(codecID);
     mSignalledError = false;
+    mExtradataReady = false;
+    mReconfiguring = false;
+    mInputBufferSize = 0;
+    mResampledDataSize = 0;
+    mResampledData = NULL;
+    mAudioClock = 0;
     mOutputPortSettingsChange = NONE;
     mEOSStatus = INPUT_DATA_AVAILABLE;
 }
