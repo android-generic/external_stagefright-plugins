@@ -18,8 +18,11 @@
 #define LOG_TAG "FFMPEG"
 #include <utils/Log.h>
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include "ffmpeg_source.h"
 
 #include <media/MediaExtractorPluginApi.h>
@@ -43,7 +46,7 @@ public:
     void reset();
     int init_check();
     int read(unsigned char *buf, size_t size);
-    int64_t seek(int64_t pos);
+    int64_t seek(int64_t pos, int whence);
     off64_t getSize();
 
 protected:
@@ -84,8 +87,11 @@ int FFSource::read(unsigned char *buf, size_t size)
         ALOGV("FFSource[%p]: end-of-stream", mSource);
         return AVERROR_EOF;
     } else if (n < 0) {
-        ALOGE("FFSource[%p]: readAt failed (%zu)", mSource, n);
-        return n == UNKNOWN_ERROR ? AVERROR(errno) : n;
+        ALOGE("FFSource[%p]: readAt failed (%zd)", mSource, n);
+        if (n == UNKNOWN_ERROR) {
+            return errno ? AVERROR(errno) : AVERROR(EIO);
+        }
+        return n;
     }
     if (n > 0) {
         ALOGV("FFsource[%p]: read = %zd", mSource, n);
@@ -95,11 +101,36 @@ int FFSource::read(unsigned char *buf, size_t size)
     return n;
 }
 
-int64_t FFSource::seek(int64_t pos)
+int64_t FFSource::seek(int64_t pos, int whence)
 {
-    ALOGV("FFSource[%p]: seek = %" PRId64, mSource, pos);
-    mOffset = pos;
-    return 0;
+    int64_t newOffset = -1;
+
+    switch (whence) {
+        case SEEK_SET:
+            newOffset = pos;
+            break;
+        case SEEK_CUR:
+            newOffset = mOffset + pos;
+            break;
+        case SEEK_END: {
+            off64_t sz = getSize();
+            if (sz < 0) {
+                return sz;
+            }
+            newOffset = sz + pos;
+            break;
+        }
+        default:
+            return AVERROR(EINVAL);
+    }
+
+    if (newOffset < 0) {
+        return AVERROR(EINVAL);
+    }
+
+    ALOGV("FFSource[%p]: seek = %" PRId64 " (whence=%d)", mSource, newOffset, whence);
+    mOffset = newOffset;
+    return mOffset;
 }
 
 off64_t FFSource::getSize()
@@ -108,7 +139,7 @@ off64_t FFSource::getSize()
 
     if (mSource->getSize(mSource->handle, &sz) != OK) {
          ALOGE("FFSource[%p] getSize failed", mSource);
-         return AVERROR(errno);
+         return errno ? AVERROR(errno) : AVERROR(EIO);
     }
     ALOGV("FFsource[%p] size = %" PRId64, mSource, sz);
 
@@ -126,14 +157,15 @@ static int android_open(URLContext *h, const char *url, int flags __unused)
 
     ALOGV("android source begin open");
 
-    if (!url) {
-        ALOGE("android url is null!");
+    static const char kPrefix[] = "android-source:";
+    const size_t kPrefixLen = sizeof(kPrefix) - 1;
+    if (!url || strncmp(url, kPrefix, kPrefixLen) != 0) {
+        ALOGE("android url is invalid!");
         return -1;
     }
 
     ALOGV("android open, url: %s", url);
-    sscanf(url + strlen("android-source:"), "%p", &source);
-    if(source == NULL){
+    if (sscanf(url + kPrefixLen, "%p", &source) != 1 || source == NULL) {
         ALOGE("ffmpeg open data source error! (invalid source)");
         return -1;
     }
@@ -185,8 +217,7 @@ static int64_t android_seek(URLContext *h, int64_t pos, int whence)
         return ffs->getSize();
     }
 
-    ffs->seek(pos);
-    return 0;
+    return ffs->seek(pos, whence & ~AVSEEK_FORCE);
 }
 
 static int android_close(URLContext *h)

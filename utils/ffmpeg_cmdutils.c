@@ -33,8 +33,9 @@ double get_rotation(AVStream *st)
         if (*tail)
             theta = 0;
     }
-    if (displaymatrix && !theta)
-        theta = -av_display_rotation_get((int32_t*) displaymatrix);
+    if (displaymatrix && displaymatrix->data &&
+        displaymatrix->size >= 9 * sizeof(int32_t) && !theta)
+        theta = -av_display_rotation_get((const int32_t*) displaymatrix->data);
 
     theta -= 360*floor(theta/360 + 0.9/360);
 
