@@ -50,6 +50,8 @@ LOCAL_SHARED_LIBRARIES := \
 	libswresample \
 	libswscale \
 	libutils
+FFDROID_DIR := external/$(AV_CODEC_LIB)/android
+include $(FFDROID_DIR)/config.mak
 ifeq ($(CONFIG_VAAPI),yes)
 LOCAL_HEADER_LIBRARIES := libva_headers
 LOCAL_SHARED_LIBRARIES += libva
