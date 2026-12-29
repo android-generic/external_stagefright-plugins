@@ -63,7 +63,7 @@ C2FFMPEGAudioDecodeInterface::C2FFMPEGAudioDecodeInterface(
     addParameter(
             DefineParam(mBitrate, C2_PARAMKEY_BITRATE)
             .withDefault(new C2StreamBitrateInfo::input(0u, 64000))
-            .withFields({C2F(mBitrate, value).inRange(8000, 320000)})
+            .withFields({C2F(mBitrate, value).inRange(8000, 10000000)})
             .withSetter(Setter<decltype(*mBitrate)>::NonStrictValueWithNoDeps)
             .build());
 
