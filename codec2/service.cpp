@@ -296,7 +296,10 @@ private:
 
         static C2R SetDmaBufUsage(bool /* mayBlock */, C2P<C2StoreDmaBufUsageInfo> &me) {
             // Vendor's TODO: put appropriate mapping logic
-            strncpy(me.set().m.heapName, "system", me.v.flexCount());
+            if (me.v.flexCount() > 0) {
+                strncpy(me.set().m.heapName, "system", me.v.flexCount());
+                me.set().m.heapName[me.v.flexCount() - 1] = '\0';
+            }
             me.set().m.allocFlags = 0;
             return C2R::Ok();
         }
