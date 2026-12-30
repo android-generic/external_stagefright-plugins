@@ -32,6 +32,10 @@
 #include <media/stagefright/foundation/hexdump.h>
 #include <utils/misc.h>
 
+extern "C" {
+#include <libavutil/mem.h>
+}
+
 #include "extractor_utils.h"
 #include "ffmpeg_utils.h"
 #include <C2FFMPEGCommon.h>

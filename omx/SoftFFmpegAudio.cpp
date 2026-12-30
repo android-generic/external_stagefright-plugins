@@ -24,6 +24,10 @@
 
 #include "ffmpeg_utils.h"
 
+extern "C" {
+#include <libavutil/mem.h>
+}
+
 #include <media/stagefright/foundation/ADebug.h>
 #include <media/stagefright/foundation/hexdump.h>
 #include <media/stagefright/MediaDefs.h>
