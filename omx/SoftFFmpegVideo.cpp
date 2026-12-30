@@ -96,6 +96,7 @@ SoftFFmpegVideo::SoftFFmpegVideo(
       mIgnoreExtradata(false),
       mStride(320),
       mSignalledError(false),
+      mHasPendingFrame(false),
       mLoggedError(0) {
 
     ALOGD("SoftFFmpegVideo component: %s codingType=%d appData: %p", name, codingType, appData);
@@ -156,25 +157,17 @@ void SoftFFmpegVideo::deInitDecoder() {
         avfilter_graph_free(&mFilterGraph);
         mFilterSrcCtx = mFilterSinkCtx = NULL;
     }
+    if (mFrame) {
+        av_frame_free(&mFrame);
+        mFrame = NULL;
+    }
     if (mCtx) {
         if (avcodec_is_open(mCtx)) {
             avcodec_flush_buffers(mCtx);
         }
-        if (mCtx->extradata) {
-            av_free(mCtx->extradata);
-            mCtx->extradata = NULL;
-            mCtx->extradata_size = 0;
-        }
-        if (mCodecAlreadyOpened) {
-            avcodec_close(mCtx);
-            mCodecAlreadyOpened = false;
-        }
         ffmpeg_hwaccel_deinit(mCtx);
-        av_freep(&mCtx);
-    }
-    if (mFrame) {
-        av_frame_free(&mFrame);
-        mFrame = NULL;
+        avcodec_free_context(&mCtx);
+        mCodecAlreadyOpened = false;
     }
     if (mPacket) {
         av_packet_free(&mPacket);
@@ -231,9 +224,9 @@ OMX_ERRORTYPE SoftFFmpegVideo::internalGetParameter(
                 return OMX_ErrorUndefined;
             }
 
-            profile->eCodecId = AV_CODEC_ID_NONE;
-            profile->nWidth   = 0;
-            profile->nHeight  = 0;
+            profile->eCodecId = mCtx ? mCtx->codec_id : AV_CODEC_ID_NONE;
+            profile->nWidth   = mCtx ? mCtx->width : 0;
+            profile->nHeight  = mCtx ? mCtx->height : 0;
 
             return OMX_ErrorNone;
         }
@@ -245,7 +238,8 @@ OMX_ERRORTYPE SoftFFmpegVideo::isRoleSupported(
     for (size_t i = 0;
          i < sizeof(kVideoComponents) / sizeof(kVideoComponents[0]);
          ++i) {
-        if (strncmp((const char *)roleParams->cRole,
+        if (mCodingType == kVideoComponents[i].mVideoCodingType &&
+            strncmp((const char *)roleParams->cRole,
                 kVideoComponents[i].mRole, OMX_MAX_STRINGNAME_SIZE - 1) == 0) {
             return OMX_ErrorNone;
         }
@@ -269,6 +263,9 @@ OMX_ERRORTYPE SoftFFmpegVideo::internalSetParameter(
         {
             OMX_PARAM_PORTDEFINITIONTYPE *newParams =
                 (OMX_PARAM_PORTDEFINITIONTYPE *)params;
+            if (newParams->nPortIndex > kOutputPortIndex) {
+                return OMX_ErrorBadPortIndex;
+            }
             OMX_VIDEO_PORTDEFINITIONTYPE *video_def = &newParams->format.video;
             OMX_PARAM_PORTDEFINITIONTYPE *def = &editPortInfo(newParams->nPortIndex)->mDef;
 
@@ -390,18 +387,20 @@ int32_t SoftFFmpegVideo::handleExtradata() {
     if (mIgnoreExtradata) {
         ALOGI("got extradata, size: %u, but ignore it", inHeader->nFilledLen);
     } else {
-        if (!mExtradataReady) {
+        if (!mExtradataReady && inHeader->nFilledLen > 0) {
             //if (mMode == MODE_H264)
             //it is possible to receive multiple input buffer with OMX_BUFFERFLAG_CODECCONFIG flag.
             //for example, H264, the first input buffer is SPS, and another is PPS!
             int orig_extradata_size = mCtx->extradata_size;
-            mCtx->extradata_size += inHeader->nFilledLen;
-            mCtx->extradata = (uint8_t *)realloc(mCtx->extradata,
-                    mCtx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
-            if (!mCtx->extradata) {
+            int new_extradata_size = orig_extradata_size + inHeader->nFilledLen;
+            uint8_t *new_extradata = (uint8_t *)av_realloc(mCtx->extradata,
+                    new_extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!new_extradata) {
                 ALOGE("ffmpeg video decoder failed to alloc extradata memory.");
                 return ERR_OOM;
             }
+            mCtx->extradata = new_extradata;
+            mCtx->extradata_size = new_extradata_size;
 
             memcpy(mCtx->extradata + orig_extradata_size,
                     inHeader->pBuffer + inHeader->nOffset,
@@ -488,6 +487,7 @@ void SoftFFmpegVideo::initPacket(AVPacket *pkt,
 
 int32_t SoftFFmpegVideo::decodeVideo() {
     int err = 0;
+    int sendErr = 0;
     int gotPic = false;
     int32_t ret = ERR_OK;
     List<BufferInfo *> &inQueue = getPortQueue(kInputPortIndex);
@@ -498,6 +498,13 @@ int32_t SoftFFmpegVideo::decodeVideo() {
         inInfo = *inQueue.begin();
         if (inInfo != NULL)  {
             inHeader = inInfo->mHeader;
+            if (mEOSStatus == INPUT_EOS_SEEN && inHeader && inHeader->nFilledLen == 0) {
+                inQueue.erase(inQueue.begin());
+                inInfo->mOwnedByUs = false;
+                notifyEmptyBufferDone(inHeader);
+                inInfo = NULL;
+                inHeader = NULL;
+            }
         }
     }
 
@@ -515,11 +522,12 @@ int32_t SoftFFmpegVideo::decodeVideo() {
     }
 
     initPacket(mPacket, inHeader);
-    err = avcodec_send_packet(mCtx, mPacket);
+    sendErr = avcodec_send_packet(mCtx, mPacket);
     av_packet_unref(mPacket);
 
-    if (err < 0 && err != AVERROR(EAGAIN)) {
-        ALOGE("ffmpeg video decoder failed to send packet. (%d)", err);
+    bool packetConsumed = (sendErr != AVERROR(EAGAIN));
+    if (sendErr < 0 && sendErr != AVERROR(EAGAIN) && !(sendErr == AVERROR_EOF && !inHeader)) {
+        ALOGE("ffmpeg video decoder failed to send packet. (%d)", sendErr);
         // don't send error to OMXCodec, skip packet!
     }
 
@@ -527,6 +535,10 @@ int32_t SoftFFmpegVideo::decodeVideo() {
 
     if (err == 0) {
         gotPic = true;
+    } else if (err == AVERROR_EOF) {
+        ALOGD("ffmpeg video decoder reached EOF.");
+        ret = ERR_FLUSHED;
+        goto decodeend;
     } else if (err == AVERROR(EAGAIN)) {
         gotPic = false;
         err = 0;
@@ -542,8 +554,8 @@ int32_t SoftFFmpegVideo::decodeVideo() {
     } else {
         if (!gotPic) {
             //stop sending empty packets if the decoder is finished
-            if ((mEOSStatus != INPUT_DATA_AVAILABLE && (mCtx->codec->capabilities & AV_CODEC_CAP_DELAY) &&
-                !inHeader) || inHeader->nFilledLen == 0) {
+            if (mEOSStatus != INPUT_DATA_AVAILABLE && (mCtx->codec->capabilities & AV_CODEC_CAP_DELAY) &&
+                (!inHeader || inHeader->nFilledLen == 0)) {
                 ALOGD("ffmpeg video decoder flushed.");
                 ret = ERR_FLUSHED;
             } else {
@@ -582,16 +594,19 @@ int32_t SoftFFmpegVideo::decodeVideo() {
 
                     // If time_base is not known, assume MPEG-like codec.
                     // A valid time_base is required to setup the filter.
-                    if (mCtx->time_base.num == 0) {
+                    if (mCtx->time_base.num <= 0 || mCtx->time_base.den <= 0) {
                         mCtx->time_base.num = 1;
                         mCtx->time_base.den = 90000;
                     }
+                    int sar_num = mCtx->sample_aspect_ratio.den > 0 ? mCtx->sample_aspect_ratio.num : 0;
+                    int sar_den = mCtx->sample_aspect_ratio.den > 0 ? mCtx->sample_aspect_ratio.den : 1;
 
                     // Allocate temporary I/O data structures.
                     inputs = avfilter_inout_alloc();
                     outputs = avfilter_inout_alloc();
                     if (!inputs || !outputs) {
                         ALOGE("oom in filter generation (i/o)");
+                        err = AVERROR(ENOMEM);
                         goto filterend;
                     }
 
@@ -599,6 +614,7 @@ int32_t SoftFFmpegVideo::decodeVideo() {
                     mFilterGraph = avfilter_graph_alloc();
                     if (!mFilterGraph) {
                         ALOGE("oom in filter generation (graph)");
+                        err = AVERROR(ENOMEM);
                         goto filterend;
                     }
 
@@ -606,6 +622,7 @@ int32_t SoftFFmpegVideo::decodeVideo() {
                     mFilterGraph->opaque = settings = (FilterSettings*)av_mallocz(sizeof(FilterSettings));
                     if (!settings) {
                         ALOGE("oom in filter generation (settings)");
+                        err = AVERROR(ENOMEM);
                         goto filterend;
                     }
                     settings->width = mFrame->width;
@@ -617,7 +634,7 @@ int32_t SoftFFmpegVideo::decodeVideo() {
                              "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
                              mFrame->width, mFrame->height, mFrame->format,
                              mCtx->time_base.num, mCtx->time_base.den,
-                             mCtx->sample_aspect_ratio.num, mCtx->sample_aspect_ratio.den);
+                             sar_num, sar_den);
                     ALOGI("filter source: %s", args);
                     err = avfilter_graph_create_filter(&mFilterSrcCtx, buffersrc, "in",
                                                        args, NULL, mFilterGraph);
@@ -664,7 +681,7 @@ int32_t SoftFFmpegVideo::decodeVideo() {
                     }
                     err = avfilter_graph_config(mFilterGraph, NULL);
                     if (err < 0) {
-                        ALOGE("failed to generate filed (config): %d", err);
+                        ALOGE("failed to generate filter (config): %d", err);
                         goto filterend;
                     }
 
@@ -672,6 +689,11 @@ filterend:
                     avfilter_inout_free(&inputs);
                     avfilter_inout_free(&outputs);
                     if (err < 0) {
+                        if (mFilterGraph) {
+                            av_freep(&mFilterGraph->opaque);
+                            avfilter_graph_free(&mFilterGraph);
+                            mFilterSrcCtx = mFilterSinkCtx = NULL;
+                        }
                         ret = ERR_SWS_FAILED;
                         goto decodeend;
                     }
@@ -705,12 +727,10 @@ filterend:
     }
 
 decodeend:
-    if (!inQueue.empty()) {
+    if (inInfo && packetConsumed && !inQueue.empty()) {
         inQueue.erase(inQueue.begin());
-        if (inInfo) {
-            inInfo->mOwnedByUs = false;
-            notifyEmptyBufferDone(inHeader);
-        }
+        inInfo->mOwnedByUs = false;
+        notifyEmptyBufferDone(inHeader);
     }
 
     return ret;
@@ -721,8 +741,8 @@ int32_t SoftFFmpegVideo::drainOneOutputBuffer() {
     BufferInfo *outInfo = *outQueue.begin();
     OMX_BUFFERHEADERTYPE *outHeader = outInfo->mHeader;
 
-    uint8_t *data[4];
-    int linesize[4];
+    uint8_t *data[4] = {};
+    int linesize[4] = {};
 
     int64_t pts = AV_NOPTS_VALUE;
     uint8_t *dst = outHeader->pBuffer;
@@ -866,8 +886,10 @@ bool SoftFFmpegVideo::handlePortSettingsChange() {
     return portWillReset;
 #else
     bool portWillReset = false;
+    uint32_t width = (mFrame && mFrame->width > 0) ? mFrame->width : mCtx->width;
+    uint32_t height = (mFrame && mFrame->height > 0) ? mFrame->height : mCtx->height;
     SoftVideoDecoderOMXComponent::handlePortSettingsChange(
-            &portWillReset, mCtx->width, mCtx->height);
+            &portWillReset, width, height);
     return portWillReset;
 #endif
 }
@@ -884,8 +906,22 @@ void SoftFFmpegVideo::onQueueFilled(OMX_U32 portIndex __unused) {
     List<BufferInfo *> &inQueue = getPortQueue(kInputPortIndex);
     List<BufferInfo *> &outQueue = getPortQueue(kOutputPortIndex);
 
-    while (((mEOSStatus != INPUT_DATA_AVAILABLE) || !inQueue.empty())
+    while (((mEOSStatus != INPUT_DATA_AVAILABLE) || mHasPendingFrame || !inQueue.empty())
             && !outQueue.empty()) {
+
+        if (mHasPendingFrame) {
+            if (handlePortSettingsChange()) {
+                ALOGV("PORT RESET w=%d h=%d", mFrame->width, mFrame->height);
+                return;
+            }
+            if (drainOneOutputBuffer() != ERR_OK) {
+                notify(OMX_EventError, OMX_ErrorUndefined, 0, NULL);
+                mSignalledError = true;
+                return;
+            }
+            mHasPendingFrame = false;
+            continue;
+        }
 
         if (mEOSStatus == INPUT_EOS_SEEN) {
             drainAllOutputBuffers();
@@ -893,13 +929,11 @@ void SoftFFmpegVideo::onQueueFilled(OMX_U32 portIndex __unused) {
         }
 
         BufferInfo *inInfo = *inQueue.begin();
-        if (inInfo == NULL) {
+        if (inInfo == NULL || inInfo->mHeader == NULL) {
+            inQueue.erase(inQueue.begin());
             continue;
         }
         OMX_BUFFERHEADERTYPE *inHeader = inInfo->mHeader;
-        if (inHeader == NULL) {
-            continue;
-        }
 
         if (inHeader->nFlags & OMX_BUFFERFLAG_EOS) {
             mEOSStatus = INPUT_EOS_SEEN;
@@ -911,6 +945,7 @@ void SoftFFmpegVideo::onQueueFilled(OMX_U32 portIndex __unused) {
             if (handleExtradata() != ERR_OK) {
                 notify(OMX_EventError, OMX_ErrorUndefined, 0, NULL);
                 mSignalledError = true;
+                return;
             }
             continue;
         }
@@ -938,7 +973,8 @@ void SoftFFmpegVideo::onQueueFilled(OMX_U32 portIndex __unused) {
         }
 
         if (handlePortSettingsChange()) {
-            ALOGV("PORT RESET w=%d h=%d", mCtx->width, mCtx->height);
+            ALOGV("PORT RESET w=%d h=%d", mFrame->width, mFrame->height);
+            mHasPendingFrame = true;
             return;
         }
 
@@ -953,22 +989,33 @@ void SoftFFmpegVideo::onQueueFilled(OMX_U32 portIndex __unused) {
 void SoftFFmpegVideo::onPortFlushCompleted(OMX_U32 portIndex) {
     ALOGV("ffmpeg video decoder flush port(%u)", portIndex);
     if (portIndex == kInputPortIndex) {
+        if (mFilterGraph) {
+            av_freep(&mFilterGraph->opaque);
+            avfilter_graph_free(&mFilterGraph);
+            mFilterSrcCtx = mFilterSinkCtx = NULL;
+        }
+        if (mFrame) {
+            av_frame_unref(mFrame);
+        }
         if (mCtx && avcodec_is_open(mCtx)) {
             //Make sure that the next buffer output does not still
             //depend on fragments from the last one decoded.
             avcodec_flush_buffers(mCtx);
         }
+        mHasPendingFrame = false;
         mEOSStatus = INPUT_DATA_AVAILABLE;
     }
 }
 
 void SoftFFmpegVideo::onReset() {
     ALOGV("onReset()");
-    enum AVCodecID codecID = mCtx->codec_id;
+    enum AVCodecID codecID = mCtx ? mCtx->codec_id : AV_CODEC_ID_NONE;
     deInitDecoder();
     initDecoder(codecID);
     SoftVideoDecoderOMXComponent::onReset();
     mSignalledError = false;
+    mHasPendingFrame = false;
+    mLoggedError = 0;
     mExtradataReady = false;
     mEOSStatus = INPUT_DATA_AVAILABLE;
 }

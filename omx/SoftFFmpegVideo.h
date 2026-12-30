@@ -101,6 +101,7 @@ private:
     int32_t mOutputHeight;
 
     bool mSignalledError;
+    bool mHasPendingFrame;
     int mLoggedError;
 
     void     initInputFormat(uint32_t mode, OMX_PARAM_PORTDEFINITIONTYPE *def);

@@ -50,9 +50,8 @@ struct SoftFFmpegAudio : public SimpleSoftOMXComponent {
             OMX_COMPONENTTYPE **component);
 
 public:
-    static int64_t *sAudioClock;
-    static int64_t getAudioClock(void);
-    static void setAudioClock(int64_t value);
+    int64_t getAudioClock(void) const;
+    void setAudioClock(int64_t value);
 
     static SoftOMXComponent* createSoftOMXComponent(
             const char *name, const OMX_CALLBACKTYPE *callbacks,
@@ -143,6 +142,7 @@ private:
     } mOutputPortSettingsChange;
 
     bool mReconfiguring;
+    int64_t mAudioClock;
 
     void setMode(const char *name);
     void initInputFormat(uint32_t mode, OMX_PARAM_PORTDEFINITIONTYPE &def);
