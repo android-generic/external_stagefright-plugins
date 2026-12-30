@@ -495,7 +495,7 @@ c2_status_t C2FFMPEGAudioDecodeComponent::onInit() {
 
 c2_status_t C2FFMPEGAudioDecodeComponent::onStop() {
     ALOGD("onStop");
-    return C2_OK;
+    return onFlush_sm();
 }
 
 void C2FFMPEGAudioDecodeComponent::onReset() {
