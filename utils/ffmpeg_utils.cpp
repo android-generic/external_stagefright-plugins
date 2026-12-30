@@ -63,15 +63,32 @@ static void sanitize(uint8_t *line){
     }
 }
 
+static int av_log_level_to_android(int level) {
+    if (level <= AV_LOG_ERROR) {
+        return ANDROID_LOG_ERROR;
+    } else if (level <= AV_LOG_WARNING) {
+        return ANDROID_LOG_WARN;
+    } else if (level <= AV_LOG_INFO) {
+        return ANDROID_LOG_INFO;
+    } else if (level <= AV_LOG_VERBOSE) {
+        return ANDROID_LOG_DEBUG;
+    } else {
+        return ANDROID_LOG_VERBOSE;
+    }
+}
+
 void nam_av_log_callback(void* ptr, int level, const char* fmt, va_list vl)
 {
     static int print_prefix = 1;
     static int count;
+    static int prev_prio = ANDROID_LOG_INFO;
     static char prev[1024];
     char line[1024];
 
     if (level > av_log_get_level())
         return;
+
+    int prio = av_log_level_to_android(level);
 
     pthread_mutex_lock(&s_log_mutex);
     av_log_format_line(ptr, level, fmt, vl, line, sizeof(line), &print_prefix);
@@ -82,26 +99,32 @@ void nam_av_log_callback(void* ptr, int level, const char* fmt, va_list vl)
         return;
     }
     if (count > 0) {
-        ALOGI("Last message repeated %d times\n", count);
+        LOG_PRI(prev_prio, LOG_TAG, "Last message repeated %d times\n", count);
         count = 0;
     }
     snprintf(prev, sizeof(prev), "%s", line);
+    prev_prio = prio;
     sanitize((uint8_t *)line);
 
 #if 0
-    ALOGI("%s", line);
+    LOG_PRI(prio, LOG_TAG, "%s", line);
 #else
 #define LOG_BUF_SIZE 1024
     static char g_msg[LOG_BUF_SIZE];
     static size_t g_msg_len = 0;
+    static int g_msg_prio = ANDROID_LOG_INFO;
 
     size_t line_len = strlen(line);
     bool saw_lf = (strchr(line, '\n') != NULL);
 
     if (g_msg_len > 0 && g_msg_len + line_len >= LOG_BUF_SIZE) {
         g_msg[g_msg_len] = '\0';
-        ALOGI("%s", g_msg);
+        LOG_PRI(g_msg_prio, LOG_TAG, "%s", g_msg);
         g_msg_len = 0;
+    }
+
+    if (g_msg_len == 0) {
+        g_msg_prio = prio;
     }
 
     size_t copy_len = line_len;
@@ -113,7 +136,7 @@ void nam_av_log_callback(void* ptr, int level, const char* fmt, va_list vl)
     g_msg[g_msg_len] = '\0';
 
     if (saw_lf || g_msg_len >= LOG_BUF_SIZE - 1) {
-        ALOGI("%s", g_msg);
+        LOG_PRI(g_msg_prio, LOG_TAG, "%s", g_msg);
         g_msg_len = 0;
         g_msg[0] = '\0';
     }
