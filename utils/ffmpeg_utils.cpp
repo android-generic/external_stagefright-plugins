@@ -18,6 +18,11 @@
 #define LOG_TAG "FFMPEG"
 #include <log/log.h>
 
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+
 #include <cutils/properties.h>
 
 extern "C" {
@@ -30,6 +35,7 @@ extern "C" {
 
 // log
 static int flags;
+static pthread_mutex_t s_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 namespace android {
 
@@ -44,7 +50,6 @@ static void sanitize(uint8_t *line){
     }
 }
 
-// TODO, remove static variables to support multi-instances
 void nam_av_log_callback(void* ptr, int level, const char* fmt, va_list vl)
 {
     static int print_prefix = 1;
@@ -54,17 +59,20 @@ void nam_av_log_callback(void* ptr, int level, const char* fmt, va_list vl)
 
     if (level > av_log_get_level())
         return;
+
+    pthread_mutex_lock(&s_log_mutex);
     av_log_format_line(ptr, level, fmt, vl, line, sizeof(line), &print_prefix);
 
     if (print_prefix && (flags & AV_LOG_SKIP_REPEATED) && !strcmp(line, prev)){
         count++;
+        pthread_mutex_unlock(&s_log_mutex);
         return;
     }
     if (count > 0) {
         ALOGI("Last message repeated %d times\n", count);
         count = 0;
     }
-    strcpy(prev, line);
+    snprintf(prev, sizeof(prev), "%s", line);
     sanitize((uint8_t *)line);
 
 #if 0
@@ -72,36 +80,32 @@ void nam_av_log_callback(void* ptr, int level, const char* fmt, va_list vl)
 #else
 #define LOG_BUF_SIZE 1024
     static char g_msg[LOG_BUF_SIZE];
-    static int g_msg_len = 0;
+    static size_t g_msg_len = 0;
 
-    int saw_lf, check_len;
+    size_t line_len = strlen(line);
+    bool saw_lf = (strchr(line, '\n') != NULL);
 
-    do {
-        check_len = g_msg_len + strlen(line) + 1;
-        if (check_len <= LOG_BUF_SIZE) {
-            /* lf: Line feed ('\n') */
-            saw_lf = (strchr(line, '\n') != NULL) ? 1 : 0;
-            strncpy(g_msg + g_msg_len, line, strlen(line));
-            g_msg_len += strlen(line);
-            if (!saw_lf) {
-               /* skip */
-               return;
-            } else {
-               /* attach the line feed */
-               g_msg_len += 1;
-               g_msg[g_msg_len] = '\n';
-            }
-        } else {
-            /* trace is fragmented */
-            g_msg_len += 1;
-            g_msg[g_msg_len] = '\n';
-        }
+    if (g_msg_len > 0 && g_msg_len + line_len >= LOG_BUF_SIZE) {
+        g_msg[g_msg_len] = '\0';
         ALOGI("%s", g_msg);
-        /* reset g_msg and g_msg_len */
-        memset(g_msg, 0, LOG_BUF_SIZE);
         g_msg_len = 0;
-     } while (check_len > LOG_BUF_SIZE);
+    }
+
+    size_t copy_len = line_len;
+    if (copy_len >= LOG_BUF_SIZE - 1) {
+        copy_len = LOG_BUF_SIZE - 1;
+    }
+    memcpy(g_msg + g_msg_len, line, copy_len);
+    g_msg_len += copy_len;
+    g_msg[g_msg_len] = '\0';
+
+    if (saw_lf || g_msg_len >= LOG_BUF_SIZE - 1) {
+        ALOGI("%s", g_msg);
+        g_msg_len = 0;
+        g_msg[0] = '\0';
+    }
 #endif
+    pthread_mutex_unlock(&s_log_mutex);
 }
 
 void nam_av_log_set_flags(int arg)
@@ -167,10 +171,21 @@ bool setup_vorbis_extradata(uint8_t **extradata, int *extradata_size,
         const uint8_t *header_start[3], const int header_len[3])
 {
     uint8_t *p = NULL;
-    int len = 0;
+    int64_t len = 0;
     int i = 0;
 
-    len = header_len[0] + header_len[1] + header_len[2];
+    for (i = 0; i < 3; i++) {
+        if (header_len[i] < 0 || (header_len[i] > 0 && !header_start[i])) {
+            ALOGE("invalid vorbis header[%d]: ptr=%p len=%d", i, header_start[i], header_len[i]);
+            return false;
+        }
+        len += header_len[i];
+    }
+    if (header_len[0] <= 0 || header_len[2] <= 0 || len > INT_MAX / 2) {
+        ALOGE("incomplete or oversized vorbis headers (%d, %d, %d)",
+              header_len[0], header_len[1], header_len[2]);
+        return false;
+    }
     p = *extradata = (uint8_t *)av_mallocz(64 + len + len/255);
     if (!p) {
         ALOGE("oom for vorbis extradata");
