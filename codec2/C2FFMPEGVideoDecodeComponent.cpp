@@ -209,7 +209,9 @@ c2_status_t C2FFMPEGVideoDecodeComponent::openDecoder() {
     }
 
     if (mCtx->codec_id != AV_CODEC_ID_AV1 || C2FFMPEGVideoDecodeComponent::mAV1CanUseHwaccel.load()) {
-        ffmpeg_hwaccel_init(mCtx);
+        if (ffmpeg_hwaccel_init(mCtx) != 0 && mCtx->codec_id == AV_CODEC_ID_AV1) {
+            C2FFMPEGVideoDecodeComponent::mAV1CanUseHwaccel.store(false);
+        }
     }
 
 #if CONFIG_VAAPI
@@ -1133,6 +1135,12 @@ c2_status_t C2FFMPEGVideoDecodeComponent::onInit() {
 
 c2_status_t C2FFMPEGVideoDecodeComponent::onStop() {
     ALOGD("onStop");
+    onFlush_sm();
+#if CONFIG_VAAPI
+    mPendingSurfaces.clear();
+    mAvailableSurfaces.clear();
+    mBlockPool.reset();
+#endif
     return C2_OK;
 }
 

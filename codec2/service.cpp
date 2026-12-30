@@ -160,7 +160,7 @@ public:
                 return C2_OK;
             }
         }
-        ALOGE("createInterface: unknown component = %s", name.c_str());
+        ALOGV("createInterface: unknown component = %s", name.c_str());
         return C2_NOT_FOUND;
     }
 
