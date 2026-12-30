@@ -12,6 +12,13 @@ LOCAL_SHARED_LIBRARIES += \
 	libcutils         \
 	liblog
 
+FFDROID_DIR := external/$(AV_CODEC_LIB)/android
+include $(FFDROID_DIR)/config.mak
+ifeq ($(CONFIG_VAAPI),yes)
+LOCAL_HEADER_LIBRARIES += libva_headers
+LOCAL_SHARED_LIBRARIES += libva
+endif
+
 LOCAL_MODULE := libffmpeg_utils
 
 LOCAL_EXPORT_C_INCLUDE_DIRS := $(LOCAL_PATH)
