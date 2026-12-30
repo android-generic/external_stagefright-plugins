@@ -131,6 +131,7 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
                 .withFields({
                     C2F(mProfileLevel, profile).oneOf({
                             C2Config::PROFILE_HEVC_MAIN,
+                            C2Config::PROFILE_HEVC_MAIN_10,
                             C2Config::PROFILE_HEVC_MAIN_STILL}),
                     C2F(mProfileLevel, level).oneOf({
                             C2Config::LEVEL_HEVC_MAIN_1,
@@ -196,7 +197,7 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
             addParameter(
                     DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
                     .withDefault(new C2StreamProfileLevelInfo::input(0u,
-                            C2Config::PROFILE_VP9_0, C2Config::LEVEL_VP9_5))
+                            C2Config::PROFILE_VP9_0, C2Config::LEVEL_VP9_5_1))
                     .withFields({
                         C2F(mProfileLevel, profile).oneOf({
                                 C2Config::PROFILE_VP9_0,
@@ -211,6 +212,8 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
                                 C2Config::LEVEL_VP9_4,
                                 C2Config::LEVEL_VP9_4_1,
                                 C2Config::LEVEL_VP9_5,
+                                C2Config::LEVEL_VP9_5_1,
+                                C2Config::LEVEL_VP9_5_2,
                         })
                     })
                     .withSetter(ProfileLevelSetter, mSize)
