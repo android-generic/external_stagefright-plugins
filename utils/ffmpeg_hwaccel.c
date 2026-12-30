@@ -5,7 +5,124 @@
 
 #include "config.h"
 #include "ffmpeg_hwaccel.h"
+#include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#if CONFIG_VAAPI
+#include "libavutil/hwcontext_vaapi.h"
+#include <va/va.h>
+#endif
+
+#if CONFIG_VAAPI
+static int vaapi_profile_matches_codec(VAProfile profile, enum AVCodecID codec_id) {
+    switch (codec_id) {
+        case AV_CODEC_ID_MPEG2VIDEO:
+            return profile == VAProfileMPEG2Simple || profile == VAProfileMPEG2Main;
+        case AV_CODEC_ID_H263:
+            return profile == VAProfileH263Baseline;
+        case AV_CODEC_ID_MPEG4:
+            return profile == VAProfileMPEG4Simple ||
+                   profile == VAProfileMPEG4AdvancedSimple ||
+                   profile == VAProfileMPEG4Main;
+        case AV_CODEC_ID_H264:
+            return profile == VAProfileH264ConstrainedBaseline ||
+                   profile == VAProfileH264Main ||
+                   profile == VAProfileH264High
+#if VA_CHECK_VERSION(1, 18, 0)
+                   || profile == VAProfileH264High10
+#endif
+                   ;
+        case AV_CODEC_ID_HEVC:
+#if VA_CHECK_VERSION(0, 37, 0)
+            if (profile == VAProfileHEVCMain || profile == VAProfileHEVCMain10)
+                return 1;
+#endif
+#if VA_CHECK_VERSION(1, 2, 0)
+            if (profile == VAProfileHEVCMain12 ||
+                profile == VAProfileHEVCMain422_10 ||
+                profile == VAProfileHEVCMain422_12 ||
+                profile == VAProfileHEVCMain444 ||
+                profile == VAProfileHEVCMain444_10 ||
+                profile == VAProfileHEVCMain444_12 ||
+                profile == VAProfileHEVCSccMain ||
+                profile == VAProfileHEVCSccMain10 ||
+                profile == VAProfileHEVCSccMain444)
+                return 1;
+#endif
+            return 0;
+        case AV_CODEC_ID_MJPEG:
+            return profile == VAProfileJPEGBaseline;
+        case AV_CODEC_ID_WMV3:
+        case AV_CODEC_ID_VC1:
+            return profile == VAProfileVC1Simple ||
+                   profile == VAProfileVC1Main ||
+                   profile == VAProfileVC1Advanced;
+        case AV_CODEC_ID_VP8:
+            return profile == VAProfileVP8Version0_3;
+        case AV_CODEC_ID_VP9:
+#if VA_CHECK_VERSION(0, 38, 0)
+            if (profile == VAProfileVP9Profile0)
+                return 1;
+#endif
+#if VA_CHECK_VERSION(0, 39, 0)
+            if (profile == VAProfileVP9Profile1 ||
+                profile == VAProfileVP9Profile2 ||
+                profile == VAProfileVP9Profile3)
+                return 1;
+#endif
+            return 0;
+        case AV_CODEC_ID_AV1:
+#if VA_CHECK_VERSION(1, 8, 0)
+            return profile == VAProfileAV1Profile0 || profile == VAProfileAV1Profile1;
+#else
+            return 0;
+#endif
+        default:
+            return 1;
+    }
+}
+
+static int vaapi_codec_supported(AVBufferRef *hw_device_ctx, enum AVCodecID codec_id) {
+    AVHWDeviceContext *device_ctx = (AVHWDeviceContext *)hw_device_ctx->data;
+    AVVAAPIDeviceContext *hwctx = (AVVAAPIDeviceContext *)device_ctx->hwctx;
+    VADisplay display = hwctx->display;
+    int max_profiles = vaMaxNumProfiles(display);
+    int max_entrypoints = vaMaxNumEntrypoints(display);
+    if (max_profiles <= 0 || max_entrypoints <= 0) {
+        return 0;
+    }
+
+    VAProfile *profiles = av_malloc_array(max_profiles, sizeof(*profiles));
+    VAEntrypoint *entrypoints = av_malloc_array(max_entrypoints, sizeof(*entrypoints));
+    if (!profiles || !entrypoints) {
+        av_free(profiles);
+        av_free(entrypoints);
+        return 0;
+    }
+
+    int num_profiles = 0;
+    int supported = 0;
+    if (vaQueryConfigProfiles(display, profiles, &num_profiles) == VA_STATUS_SUCCESS) {
+        for (int i = 0; i < num_profiles && !supported; i++) {
+            if (!vaapi_profile_matches_codec(profiles[i], codec_id)) {
+                continue;
+            }
+            int num_entrypoints = 0;
+            if (vaQueryConfigEntrypoints(display, profiles[i], entrypoints, &num_entrypoints) == VA_STATUS_SUCCESS) {
+                for (int j = 0; j < num_entrypoints; j++) {
+                    if (entrypoints[j] == VAEntrypointVLD) {
+                        supported = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    av_free(profiles);
+    av_free(entrypoints);
+    return supported;
+}
+#endif
 
 int ffmpeg_hwaccel_init(AVCodecContext *avctx) {
     if (!property_get_bool("media.sf.hwaccel", 0))
@@ -35,6 +152,16 @@ int ffmpeg_hwaccel_init(AVCodecContext *avctx) {
                      av_hwdevice_get_type_name(config->device_type));
             continue;
         }
+
+#if CONFIG_VAAPI
+        if (config->device_type == AV_HWDEVICE_TYPE_VAAPI &&
+            !vaapi_codec_supported(avctx->hw_device_ctx, avctx->codec_id)) {
+            ALOGD("ffmpeg_hwaccel_init: VA-API has no VLD decode support for %s, using software",
+                  codec->name);
+            av_buffer_unref(&avctx->hw_device_ctx);
+            continue;
+        }
+#endif
 
         // Don't use multithreading.
         avctx->thread_count = 1;
